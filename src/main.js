@@ -15,6 +15,7 @@ const copyAddress = $("copy-address");
 const copyKey = $("copy-key");
 const copyPairLink = $("copy-pair-link");
 const toast = $("toast");
+const deviceSelect = $("device-select");
 let running = false;
 let selectedBitrate = 96000;
 let toastTimer;
@@ -23,6 +24,14 @@ const desktopWindow = getCurrentWindow();
 $("minimize-window").addEventListener("click", () => desktopWindow.minimize());
 $("maximize-window").addEventListener("click", () => desktopWindow.toggleMaximize());
 $("close-window").addEventListener("click", () => desktopWindow.close());
+$(".topbar").addEventListener("pointerdown", (event) => {
+  if (event.button === 0 && !event.target.closest("button, a")) {
+    desktopWindow.startDragging();
+  }
+});
+$(".topbar").addEventListener("dblclick", (event) => {
+  if (!event.target.closest("button, a")) desktopWindow.toggleMaximize();
+});
 
 const tabs = [
   { button: $("tab-stream"), panel: $("stream-view") },
@@ -51,6 +60,16 @@ function showToast(message) {
   toast.classList.add("visible");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => toast.classList.remove("visible"), 2200);
+}
+
+function invokeWithTimeout(command, args = {}, timeoutMs = 5000) {
+  let timer;
+  return Promise.race([
+    invoke(command, args),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${command} did not respond in time.`)), timeoutMs);
+    }),
+  ]).finally(() => clearTimeout(timer));
 }
 
 document.querySelectorAll(".quality-option").forEach((button) => {
@@ -96,7 +115,10 @@ startButton.addEventListener("click", async () => {
       startButton.innerHTML = '<span class="button-icon">▶</span> Start streaming';
       setStatus("", "Ready when you are", "Audio capture stays off until someone connects.");
     } else {
-      const result = await invoke("start_stream", { bitrate: selectedBitrate });
+      const result = await invoke("start_stream", {
+        bitrate: selectedBitrate,
+        deviceId: deviceSelect.value,
+      });
       running = true;
       sessionKey.textContent = result.sessionKey;
       sessionKey.dataset.copy = result.sessionKey;
@@ -129,14 +151,30 @@ startButton.addEventListener("click", async () => {
 
 async function initializeDesktop() {
   try {
-    const startup = await invoke("get_startup_info");
+    const startup = await invokeWithTimeout("get_startup_info");
     const endpoint = `udp://${startup.address}:45820`;
     address.textContent = endpoint;
     address.dataset.copy = endpoint;
     copyAddress.disabled = false;
     networkState.innerHTML = '<span class="tiny-dot"></span> Ready on your Wi-Fi network';
     networkState.classList.add("online");
-    $("device-hint").textContent = `Capturing the default playback device: ${startup.audioSource}`;
+    const devices = await invokeWithTimeout("get_audio_devices");
+    const selectedDevice = deviceSelect.value;
+    deviceSelect.replaceChildren(...devices.map((device) => {
+      const option = document.createElement("option");
+      option.value = device.id;
+      option.textContent = `${device.name}${device.isDefault ? " · Default" : ""}`;
+      return option;
+    }));
+    if (devices.some((device) => device.id === selectedDevice)) {
+      deviceSelect.value = selectedDevice;
+    } else if (devices.length > 0) {
+      deviceSelect.value = devices.find((device) => device.isDefault)?.id ?? devices[0].id;
+    }
+    $("device-hint").textContent = devices.length
+      ? `Captures audio from ${deviceSelect.selectedOptions[0].textContent}.`
+      : "No active playback output found. Connect or enable a Windows audio device.";
+    startButton.disabled = devices.length === 0;
 
     await listen("stream-status", ({ payload }) => {
       if (payload.state === "connected") {
@@ -154,7 +192,7 @@ async function initializeDesktop() {
     });
 
     await listen("stream-stats", ({ payload }) => {
-      $("device-hint").textContent = `${payload.rateKbps} kbps sent · ${payload.packets} packets`;
+      $("device-hint").textContent = `${payload.source} · ${payload.rateKbps} kb/s · peak ${payload.peakDbfs.toFixed(0)} dBFS · RMS ${payload.rmsDbfs.toFixed(0)} dBFS`;
     });
   } catch (error) {
     address.textContent = "Network address unavailable";
@@ -164,7 +202,3 @@ async function initializeDesktop() {
 }
 
 initializeDesktop();
-
-$("help-button").addEventListener("click", () => {
-  showToast("Stream App streams locally. The Android receiver is a later step.");
-});

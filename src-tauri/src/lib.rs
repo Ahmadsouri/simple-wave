@@ -33,7 +33,14 @@ struct StreamSession {
 #[serde(rename_all = "camelCase")]
 struct StartupInfo {
     address: IpAddr,
-    audio_source: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioDeviceInfo {
+    id: String,
+    name: String,
+    is_default: bool,
 }
 
 #[derive(Serialize)]
@@ -55,6 +62,9 @@ struct StreamStatus {
 struct StreamStats {
     rate_kbps: u32,
     packets: u64,
+    source: String,
+    peak_dbfs: f32,
+    rms_dbfs: f32,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +72,24 @@ struct ControlMessage {
     #[serde(rename = "type")]
     kind: String,
     protocol: String,
+    token: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoveryResponse {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    protocol: &'static str,
+    name: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PairingResponse {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    protocol: &'static str,
     token: String,
 }
 
@@ -83,21 +111,45 @@ struct WelcomeMessage {
 }
 
 #[tauri::command]
-fn get_startup_info() -> Result<StartupInfo, String> {
-    windows_core::init_mta().map_err(|error| error.to_string())?;
-    let enumerator = DeviceEnumerator::new().map_err(|error| error.to_string())?;
-    let device = enumerator
-        .get_default_device(Direction::Render)
-        .map_err(|error| format!("No default playback device was found: {error}"))?;
-    let audio_source = device
-        .get_friendlyname()
-        .map_err(|error| error.to_string())?;
-    let address = local_network_address()?;
+async fn get_startup_info() -> Result<StartupInfo, String> {
+    let address = tauri::async_runtime::spawn_blocking(local_network_address)
+        .await
+        .map_err(|error| format!("Network address lookup failed: {error}"))??;
+    Ok(StartupInfo { address })
+}
 
-    Ok(StartupInfo {
-        address,
-        audio_source,
+#[tauri::command]
+async fn get_audio_devices() -> Result<Vec<AudioDeviceInfo>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        windows_core::init_mta().map_err(|error| error.to_string())?;
+        let enumerator = DeviceEnumerator::new().map_err(|error| error.to_string())?;
+        let default_id = enumerator
+            .get_default_device(Direction::Render)
+            .ok()
+            .and_then(|device| device.get_id().ok());
+        let devices = enumerator
+            .get_device_collection(Direction::Render)
+            .map_err(|error| format!("Could not list playback devices: {error}"))?;
+        let mut result = Vec::new();
+        for device in &devices {
+            let device =
+                device.map_err(|error| format!("Could not read a playback device: {error}"))?;
+            let id = device
+                .get_id()
+                .map_err(|error| format!("Could not read a playback device ID: {error}"))?;
+            let name = device
+                .get_friendlyname()
+                .map_err(|error| format!("Could not read a playback device name: {error}"))?;
+            result.push(AudioDeviceInfo {
+                is_default: default_id.as_deref() == Some(id.as_str()),
+                id,
+                name,
+            });
+        }
+        Ok(result)
     })
+    .await
+    .map_err(|error| format!("Playback device enumeration failed: {error}"))?
 }
 
 #[tauri::command]
@@ -105,9 +157,13 @@ fn start_stream(
     app: AppHandle,
     state: State<'_, AppState>,
     bitrate: u32,
+    device_id: String,
 ) -> Result<SessionInfo, String> {
     if !is_supported_bitrate(bitrate) {
         return Err("Choose one of the available stream quality presets.".to_string());
+    }
+    if device_id.trim().is_empty() {
+        return Err("Choose an active Windows playback output first.".to_string());
     }
 
     let mut session = state
@@ -133,6 +189,7 @@ fn start_stream(
         worker_stop.clone(),
         session_key.clone(),
         bitrate,
+        device_id,
     )?;
 
     *session = Some(StreamSession {
@@ -170,6 +227,7 @@ pub fn run() {
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             get_startup_info,
+            get_audio_devices,
             start_stream,
             stop_stream
         ])
@@ -203,12 +261,17 @@ fn is_supported_bitrate(bitrate: u32) -> bool {
     matches!(bitrate, 48_000 | 96_000 | 160_000)
 }
 
-fn parse_authorized_control(payload: &[u8], session_key: &str) -> Option<ControlMessage> {
+fn parse_control(payload: &[u8]) -> Option<ControlMessage> {
     let message = serde_json::from_slice::<ControlMessage>(payload).ok()?;
-    if message.protocol != "airwave/1" || message.token != session_key {
+    if message.protocol != "airwave/1" {
         return None;
     }
     Some(message)
+}
+
+fn parse_authorized_control(payload: &[u8], session_key: &str) -> Option<ControlMessage> {
+    let message = parse_control(payload)?;
+    (message.token.as_deref() == Some(session_key)).then_some(message)
 }
 
 fn spawn_server(
@@ -217,12 +280,13 @@ fn spawn_server(
     stop: Arc<AtomicBool>,
     session_key: String,
     bitrate: u32,
+    device_id: String,
 ) -> Result<JoinHandle<()>, String> {
     thread::Builder::new()
         .name("airwave-udp-control".to_string())
         .spawn(move || {
             emit_status(&app, "waiting", None);
-            serve_connections(app, socket, stop, session_key, bitrate);
+            serve_connections(app, socket, stop, session_key, bitrate, device_id);
         })
         .map_err(|error| format!("Could not start the stream service: {error}"))
 }
@@ -233,23 +297,67 @@ fn serve_connections(
     stop: Arc<AtomicBool>,
     session_key: String,
     bitrate: u32,
+    device_id: String,
 ) {
     let mut receiver: Option<SocketAddr> = None;
     let mut last_seen = Instant::now();
     let mut capture_stop: Option<Arc<AtomicBool>> = None;
     let mut capture_worker: Option<JoinHandle<Result<(), String>>> = None;
     let mut session_id = [0_u8; 16];
+    let mut reserved_peer: Option<SocketAddr> = None;
+    let mut reservation_deadline = Instant::now();
     let mut packet = [0_u8; 1500];
 
     while !stop.load(Ordering::Relaxed) {
         match socket.recv_from(&mut packet) {
             Ok((length, peer)) => {
+                let Some(message) = parse_control(&packet[..length]) else {
+                    continue;
+                };
+
+                if message.kind == "discover" {
+                    let response = DiscoveryResponse {
+                        kind: "server",
+                        protocol: "airwave/1",
+                        name: computer_name(),
+                    };
+                    if let Ok(response) = serde_json::to_vec(&response) {
+                        let _ = socket.send_to(&response, peer);
+                    }
+                    continue;
+                }
+
+                if message.kind == "pair" {
+                    if receiver.is_some_and(|active| active != peer)
+                        || reserved_peer.is_some_and(|reserved| reserved != peer)
+                    {
+                        let _ = send_control_error(&socket, peer, "busy");
+                        continue;
+                    }
+                    reserved_peer = Some(peer);
+                    reservation_deadline = Instant::now() + Duration::from_secs(20);
+                    let response = PairingResponse {
+                        kind: "paired",
+                        protocol: "airwave/1",
+                        token: session_key.clone(),
+                    };
+                    if let Ok(response) = serde_json::to_vec(&response) {
+                        let _ = socket.send_to(&response, peer);
+                    }
+                    continue;
+                }
+
                 let Some(message) = parse_authorized_control(&packet[..length], &session_key)
                 else {
                     continue;
                 };
-
                 if message.kind == "hello" && receiver.is_none() {
+                    if reserved_peer.is_some_and(|reserved| reserved != peer) {
+                        continue;
+                    }
+                    if reserved_peer == Some(peer) {
+                        reserved_peer = None;
+                    }
                     rand::thread_rng().fill_bytes(&mut session_id);
                     let welcome = WelcomeMessage {
                         kind: "welcome",
@@ -283,6 +391,7 @@ fn serve_connections(
                     let session_stop = Arc::new(AtomicBool::new(false));
                     let thread_stop = session_stop.clone();
                     let worker_session_id = session_id;
+                    let capture_device_id = device_id.clone();
                     match thread::Builder::new()
                         .name("airwave-wasapi-opus".to_string())
                         .spawn(move || {
@@ -291,6 +400,7 @@ fn serve_connections(
                                 peer,
                                 bitrate,
                                 worker_session_id,
+                                capture_device_id,
                                 thread_stop.clone(),
                                 app_for_capture.clone(),
                             );
@@ -318,6 +428,24 @@ fn serve_connections(
                     && (message.kind == "ping" || message.kind == "hello")
                 {
                     last_seen = Instant::now();
+                    if message.kind == "hello" {
+                        let welcome = WelcomeMessage {
+                            kind: "welcome",
+                            protocol: "airwave/1",
+                            codec: "opus",
+                            sample_rate: SAMPLE_RATE,
+                            channels: CHANNELS as u8,
+                            frame_duration_ms: 20,
+                            bitrate_bps: bitrate,
+                            fec: true,
+                            packet_loss_target_percent: 5,
+                            stream_port: PORT,
+                            session_id: encode_hex(&session_id),
+                        };
+                        if let Ok(response) = serde_json::to_vec(&welcome) {
+                            let _ = socket.send_to(&response, peer);
+                        }
+                    }
                 }
             }
             Err(error)
@@ -329,6 +457,10 @@ fn serve_connections(
                 emit_status(&app, "error", Some(error.to_string()));
                 break;
             }
+        }
+
+        if reserved_peer.is_some() && Instant::now() >= reservation_deadline {
+            reserved_peer = None;
         }
 
         if receiver.is_some() && last_seen.elapsed() > HEARTBEAT_TIMEOUT {
@@ -351,6 +483,23 @@ fn serve_connections(
     emit_status(&app, "stopped", None);
 }
 
+fn send_control_error(socket: &UdpSocket, peer: SocketAddr, error: &str) -> std::io::Result<()> {
+    let response = serde_json::json!({
+        "type": "error",
+        "protocol": "airwave/1",
+        "reason": error
+    });
+    socket.send_to(response.to_string().as_bytes(), peer)?;
+    Ok(())
+}
+
+fn computer_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "Stream App PC".to_string())
+}
+
 fn stop_capture(
     stop: &mut Option<Arc<AtomicBool>>,
     worker: &mut Option<JoinHandle<Result<(), String>>>,
@@ -368,14 +517,21 @@ fn capture_and_stream(
     receiver: SocketAddr,
     bitrate: u32,
     session_id: [u8; 16],
+    device_id: String,
     stop: Arc<AtomicBool>,
     app: AppHandle,
 ) -> Result<(), String> {
     windows_core::init_mta().map_err(|error| error.to_string())?;
     let enumerator = DeviceEnumerator::new().map_err(|error| error.to_string())?;
     let device = enumerator
-        .get_default_device(Direction::Render)
-        .map_err(|error| format!("Could not open the default playback device: {error}"))?;
+        .get_device(&device_id)
+        .map_err(|error| format!("Could not open the selected playback output: {error}"))?;
+    if device.get_direction() != Direction::Render {
+        return Err("The selected endpoint is not a Windows playback output.".to_string());
+    }
+    let source_name = device
+        .get_friendlyname()
+        .map_err(|error| format!("Could not read the selected playback output: {error}"))?;
     let mut audio_client = device
         .get_iaudioclient()
         .map_err(|error| error.to_string())?;
@@ -387,16 +543,17 @@ fn capture_and_stream(
         CHANNELS,
         None,
     );
-    let (_, minimum_period) = audio_client
+    let (default_period, minimum_period) = audio_client
         .get_device_period()
         .map_err(|error| error.to_string())?;
+    let buffer_duration = default_period.max(minimum_period);
     audio_client
         .initialize_client(
             &format,
             Direction::Capture,
             StreamMode::PollingShared {
                 autoconvert: true,
-                buffer_duration_hns: minimum_period,
+                buffer_duration_hns: buffer_duration,
             },
             None,
         )
@@ -408,7 +565,7 @@ fn capture_and_stream(
     let mut encoder = OpusEncoder::new(SAMPLE_RATE as i32, CHANNELS, Application::Audio)
         .map_err(|error| format!("Could not initialize the Opus encoder: {error}"))?;
     encoder.bitrate_bps = bitrate as i32;
-    encoder.complexity = 5;
+    encoder.complexity = 8;
     encoder.use_inband_fec = true;
     encoder.packet_loss_perc = 5;
 
@@ -419,6 +576,9 @@ fn capture_and_stream(
     let mut sequence = 0_u32;
     let mut timestamp = 0_u32;
     let mut total_packets = 0_u64;
+    let mut peak_linear = 0.0_f32;
+    let mut sum_squares = 0.0_f64;
+    let mut measured_samples = 0_u64;
     let mut bytes_in_window = 0_u64;
     let mut stats_clock = Instant::now();
 
@@ -442,12 +602,21 @@ fn capture_and_stream(
             }
             for (index, sample) in samples.iter_mut().enumerate() {
                 let offset = index * 4;
-                *sample = f32::from_le_bytes([
+                let value = f32::from_le_bytes([
                     pcm_bytes[offset],
                     pcm_bytes[offset + 1],
                     pcm_bytes[offset + 2],
                     pcm_bytes[offset + 3],
                 ]);
+                let value = if value.is_finite() {
+                    value.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                *sample = value;
+                peak_linear = peak_linear.max(value.abs());
+                sum_squares += f64::from(value) * f64::from(value);
+                measured_samples += 1;
             }
 
             let encoded_length = encoder
@@ -469,9 +638,17 @@ fn capture_and_stream(
                     StreamStats {
                         rate_kbps: (bytes_in_window.saturating_mul(8) / 1000) as u32,
                         packets: total_packets,
+                        source: source_name.clone(),
+                        peak_dbfs: linear_to_dbfs(peak_linear),
+                        rms_dbfs: linear_to_dbfs(
+                            (sum_squares / measured_samples.max(1) as f64).sqrt() as f32,
+                        ),
                     },
                 );
                 bytes_in_window = 0;
+                peak_linear = 0.0;
+                sum_squares = 0.0;
+                measured_samples = 0;
                 stats_clock = Instant::now();
             }
         }
@@ -481,6 +658,14 @@ fn capture_and_stream(
 
     let _ = audio_client.stop_stream();
     Ok(())
+}
+
+fn linear_to_dbfs(linear: f32) -> f32 {
+    if linear <= 0.0 {
+        -120.0
+    } else {
+        20.0 * linear.log10()
+    }
 }
 
 fn create_audio_packet(

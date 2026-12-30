@@ -49,11 +49,11 @@
             <label class="field-label" for="device-select">AUDIO SOURCE</label>
             <div class="select-wrap">
               <select id="device-select" aria-label="Audio source">
-                <option value="">Default playback device</option>
+                <option value="">Loading active playback outputs…</option>
               </select>
               <span class="select-arrow" aria-hidden="true">⌄</span>
             </div>
-            <div class="field-hint"><span class="hint-pulse"></span><span id="device-hint">Captures audio playing through your PC.</span></div>
+            <div class="field-hint"><span class="hint-pulse"></span><span id="device-hint">Choose the output where your PC audio is playing.</span></div>
 
             <label class="field-label quality-label" id="quality-label">STREAM QUALITY</label>
             <div class="quality-options" id="quality-options" role="radiogroup" aria-labelledby="quality-label">
@@ -70,7 +70,7 @@
 
             <div class="setup-footer">
               <div class="ready-copy"><span class="status-dot" id="status-dot"></span><span><strong id="status-title">Ready when you are</strong><small id="status-subtitle">Audio capture stays off until someone connects.</small></span></div>
-              <button class="start-button" id="start-button"><span class="button-icon">▶</span> Start streaming</button>
+              <button class="start-button" id="start-button" disabled><span class="button-icon">▶</span> Start streaming</button>
             </div>
           </article>
         </section>

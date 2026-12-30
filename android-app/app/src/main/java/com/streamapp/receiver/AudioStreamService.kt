@@ -28,6 +28,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 class AudioStreamService : Service() {
@@ -49,9 +50,11 @@ class AudioStreamService : Service() {
 
     private val binder = LocalBinder()
     private val worker = Executors.newSingleThreadExecutor()
+    private val playbackQueue = ArrayBlockingQueue<ShortArray>(PLAYBACK_QUEUE_FRAMES)
     private val running = AtomicBoolean(false)
     @Volatile private var socket: DatagramSocket? = null
     @Volatile private var track: AudioTrack? = null
+    @Volatile private var playbackThread: Thread? = null
     @Volatile private var wakeLock: PowerManager.WakeLock? = null
     private var audioManager: AudioManager? = null
     private var focusRequest: AudioFocusRequest? = null
@@ -84,6 +87,18 @@ class AudioStreamService : Service() {
                     worker.execute { receive(host, token) }
                 }
             }
+            ACTION_DISCOVER_CONNECT -> {
+                val host = intent.getStringExtra(EXTRA_HOST)
+                if (host.isNullOrBlank()) {
+                    publish(STATE_ERROR, "Choose a discovered PC on your Wi-Fi.")
+                    stopSelf()
+                } else if (running.compareAndSet(false, true)) {
+                    startAsForeground()
+                    acquireWakeLock()
+                    publish(STATE_CONNECTING, null)
+                    worker.execute { receive(host, null) }
+                }
+            }
         }
         return START_NOT_STICKY
     }
@@ -93,7 +108,7 @@ class AudioStreamService : Service() {
         track?.setVolume(currentVolume)
     }
 
-    private fun receive(host: String, token: String) {
+    private fun receive(host: String, token: String?) {
         var decoder: OpusDecoder? = null
         try {
             val peer = InetAddress.getByName(host)
@@ -107,16 +122,11 @@ class AudioStreamService : Service() {
                 bind(InetSocketAddress(0))
             }
             socket = udp
-            val hello = JSONObject()
-                .put("type", "hello")
-                .put("protocol", PROTOCOL)
-                .put("token", token)
-                .toString()
-                .toByteArray(StandardCharsets.UTF_8)
             var lastHello = 0L
+            var sessionToken = token
             var streamId: ByteArray? = null
             var expectedSequence: Long? = null
-            var output = ShortArray(FRAME_SAMPLES * CHANNELS)
+            val output = ShortArray(FRAME_SAMPLES * CHANNELS)
             val packetBytes = ByteArray(MAX_DATAGRAM_BYTES)
             val packet = DatagramPacket(packetBytes, packetBytes.size)
             val handshakeStarted = System.currentTimeMillis()
@@ -124,7 +134,16 @@ class AudioStreamService : Service() {
             while (running.get()) {
                 val now = System.currentTimeMillis()
                 if (now - lastHello >= HELLO_INTERVAL_MS) {
-                    udp.send(DatagramPacket(hello, hello.size, peer, CONTROL_PORT))
+                    val control = if (sessionToken == null) {
+                        JSONObject().put("type", "pair").put("protocol", PROTOCOL)
+                    } else {
+                        JSONObject()
+                            .put("type", "hello")
+                            .put("protocol", PROTOCOL)
+                            .put("token", sessionToken)
+                    }
+                    val bytes = control.toString().toByteArray(StandardCharsets.UTF_8)
+                    udp.send(DatagramPacket(bytes, bytes.size, peer, CONTROL_PORT))
                     lastHello = now
                 }
 
@@ -142,6 +161,24 @@ class AudioStreamService : Service() {
                 val length = packet.length
                 if (length >= 2 && packetBytes[0] == '{'.code.toByte()) {
                     val welcome = JSONObject(String(packetBytes, 0, length, StandardCharsets.UTF_8))
+                    if (welcome.optString("protocol") != PROTOCOL) continue
+                    when (welcome.optString("type")) {
+                        "error" -> throw IllegalStateException(
+                            if (welcome.optString("reason") == "busy")
+                                "This PC is already connected to another phone."
+                            else "The PC rejected the pairing request."
+                        )
+                        "paired" -> {
+                            val issuedToken = welcome.optString("token")
+                            if (sessionToken == null &&
+                                issuedToken.matches(Regex("[0-9a-fA-F]{32}"))
+                            ) {
+                                sessionToken = issuedToken
+                                lastHello = 0L
+                            }
+                            continue
+                        }
+                    }
                     if (welcome.optString("type") != "welcome" ||
                         welcome.optString("protocol") != PROTOCOL ||
                         welcome.optString("codec") != "opus" ||
@@ -172,24 +209,22 @@ class AudioStreamService : Service() {
                 val missing = expectedSequence?.let { (sequence - it) and 0xffffffffL } ?: 0L
                 if (missing > 0x7fffffffL) continue
                 if (missing > MAX_RECOVERABLE_GAP) {
+                    playbackQueue.clear()
                     decoder.resetState()
                     expectedSequence = sequence
-                } else if (missing > 0) {
-                    repeat((missing - 1).toInt()) {
-                        val recovered = decoder.decode(null, 0, 0, output, 0, FRAME_SAMPLES, false)
-                        writePcm(output, recovered * CHANNELS)
-                    }
                 }
 
                 val opusPacket = frame.payload
-                val recoveredSamples = decoder.decode(
-                    opusPacket, 0, opusPacket.size, output, 0, FRAME_SAMPLES, missing == 1L
-                )
-                if (missing == 1L) writePcm(output, recoveredSamples * CHANNELS)
+                if (missing == 1L) {
+                    val recoveredSamples = decoder.decode(
+                        opusPacket, 0, opusPacket.size, output, 0, FRAME_SAMPLES, true
+                    )
+                    enqueuePcm(output, recoveredSamples * CHANNELS)
+                }
                 val sampleCount = decoder.decode(
                     opusPacket, 0, opusPacket.size, output, 0, FRAME_SAMPLES, false
                 )
-                writePcm(output, sampleCount * CHANNELS)
+                enqueuePcm(output, sampleCount * CHANNELS)
                 expectedSequence = (sequence + 1) and 0xffffffffL
             }
         } catch (error: Exception) {
@@ -213,7 +248,7 @@ class AudioStreamService : Service() {
             AudioFormat.ENCODING_PCM_16BIT
         )
         if (minBytes <= 0) throw IllegalStateException("This phone does not support 48 kHz stereo playback.")
-        val bufferBytes = maxOf(minBytes, FRAME_SAMPLES * CHANNELS * PCM_BYTES * TRACK_BUFFER_FRAMES)
+        val bufferBytes = maxOf(minBytes, FRAME_SAMPLES * CHANNELS * PCM_BYTES * 2)
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -237,16 +272,38 @@ class AudioStreamService : Service() {
         audioTrack.setVolume(currentVolume)
         audioTrack.play()
         track = audioTrack
+        playbackThread = Thread({ playbackLoop(audioTrack) }, "stream-app-audio-output").apply {
+        isDaemon = true
+        start()
+        }
     }
 
-    private fun writePcm(samples: ShortArray, count: Int) {
-        if (count <= 0 || !hasAudioFocus) return
-        val audioTrack = track ?: return
-        var offset = 0
-        while (offset < count && running.get() && hasAudioFocus) {
-            val written = audioTrack.write(samples, offset, count - offset, AudioTrack.WRITE_BLOCKING)
-            if (written < 0) throw IllegalStateException("Phone audio playback stopped unexpectedly.")
-            offset += written
+    private fun enqueuePcm(samples: ShortArray, count: Int) {
+        if (count <= 0) return
+        val frame = if (count == samples.size) samples.copyOf() else samples.copyOf(count)
+        if (!playbackQueue.offer(frame)) {
+        playbackQueue.poll()
+        playbackQueue.offer(frame)
+        }
+    }
+
+    private fun playbackLoop(audioTrack: AudioTrack) {
+        while (running.get()) {
+            if (!hasAudioFocus) {
+                Thread.sleep(10)
+                continue
+            }
+            val samples = playbackQueue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS) ?: continue
+            var offset = 0
+            while (offset < samples.size && running.get() && hasAudioFocus) {
+                val written = audioTrack.write(samples, offset, samples.size - offset, AudioTrack.WRITE_BLOCKING)
+                if (written < 0) {
+                    publish(STATE_ERROR, "Phone audio playback stopped unexpectedly.")
+                    running.set(false)
+                    return
+                }
+                offset += written
+            }
         }
     }
 
@@ -269,7 +326,9 @@ class AudioStreamService : Service() {
                 }
                 AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                     hasAudioFocus = false
+                    playbackQueue.clear()
                     track?.pause()
+                    track?.flush()
                 }
             }
         }
@@ -291,6 +350,12 @@ class AudioStreamService : Service() {
     }
 
     private fun releasePlayer(decoder: OpusDecoder?) {
+        running.set(false)
+        playbackQueue.clear()
+        if (Thread.currentThread() !== playbackThread) {
+            runCatching { playbackThread?.join(500) }
+        }
+        playbackThread = null
         runCatching { track?.pause() }
         runCatching { track?.flush() }
         runCatching { track?.release() }
@@ -384,6 +449,7 @@ class AudioStreamService : Service() {
 
     companion object {
         const val ACTION_CONNECT = "com.streamapp.receiver.CONNECT"
+        const val ACTION_DISCOVER_CONNECT = "com.streamapp.receiver.DISCOVER_CONNECT"
         const val ACTION_DISCONNECT = "com.streamapp.receiver.DISCONNECT"
         const val EXTRA_HOST = "host"
         const val EXTRA_TOKEN = "token"
@@ -403,9 +469,9 @@ class AudioStreamService : Service() {
         private const val SOCKET_POLL_MS = 500
         private const val HELLO_INTERVAL_MS = 2000L
         private const val HANDSHAKE_TIMEOUT_MS = 15_000L
-        private const val MAX_RECOVERABLE_GAP = 50L
+        private const val MAX_RECOVERABLE_GAP = 4L
         private const val PCM_BYTES = 2
-        private const val TRACK_BUFFER_FRAMES = 3
+        private const val PLAYBACK_QUEUE_FRAMES = 4
         private const val DEFAULT_VOLUME = 0.8f
         private const val CHANNEL_ID = "live_pc_audio"
         private const val NOTIFICATION_ID = 45820

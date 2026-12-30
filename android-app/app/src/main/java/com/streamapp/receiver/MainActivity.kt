@@ -14,6 +14,9 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import android.view.Gravity
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
@@ -25,6 +28,14 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity(), AudioStreamService.Listener {
     private lateinit var status: TextView
@@ -32,9 +43,14 @@ class MainActivity : Activity(), AudioStreamService.Listener {
     private lateinit var volumeValue: TextView
     private lateinit var volumeSlider: SeekBar
     private lateinit var connectButton: Button
+    private lateinit var nearbyPcs: LinearLayout
+    private lateinit var discoveryHint: TextView
     private var service: AudioStreamService? = null
     private var bound = false
-    private var pendingPair: Pair<String, String>? = null
+    private var pendingPair: Pair<String, String?>? = null
+    private val discoveryRunning = AtomicBoolean(false)
+    @Volatile private var discoverySocket: DatagramSocket? = null
+    private var discoveryThread: Thread? = null
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -73,6 +89,7 @@ class MainActivity : Activity(), AudioStreamService.Listener {
             serviceConnection,
             Context.BIND_AUTO_CREATE
         )
+        startDiscovery()
     }
 
     override fun onStop() {
@@ -81,6 +98,7 @@ class MainActivity : Activity(), AudioStreamService.Listener {
             unbindService(serviceConnection)
             bound = false
         }
+        stopDiscovery()
         super.onStop()
     }
 
@@ -112,7 +130,14 @@ class MainActivity : Activity(), AudioStreamService.Listener {
 
         val pairCard = card()
         pairCard.addView(label("PAIR WITH YOUR PC", 12, MINT, true))
-        pairCard.addView(label("On the PC, start streaming and copy its pairing link.", 14, MUTED), marginParams(top = 8))
+        pairCard.addView(
+            label("Start streaming on the PC, then tap its name below. No address or key to enter.", 14, MUTED),
+            marginParams(top = 8)
+        )
+        discoveryHint = label("Looking for Stream App PCs on this Wi-Fi…", 13, MUTED)
+        pairCard.addView(discoveryHint, marginParams(top = 12))
+        nearbyPcs = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        pairCard.addView(nearbyPcs, marginParams(top = 4))
         pairingInput = EditText(this).apply {
             hint = "airwave://pair?host=…&token=…"
             setHintTextColor(0xff8290a2.toInt())
@@ -203,15 +228,19 @@ class MainActivity : Activity(), AudioStreamService.Listener {
             return
         }
         pairingInput.error = null
+        connectToPc(pair.first, pair.second)
+    }
+
+    private fun connectToPc(host: String, token: String?) {
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
             .hideSoftInputFromWindow(pairingInput.windowToken, 0)
-        pendingPair = pair
+        pendingPair = host to token
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
         } else {
-            startConnection(pair)
+            startConnection(host to token)
         }
     }
 
@@ -227,9 +256,12 @@ class MainActivity : Activity(), AudioStreamService.Listener {
         }
     }
 
-    private fun startConnection(pair: Pair<String, String>) {
+    private fun startConnection(pair: Pair<String, String?>) {
         val intent = Intent(this, AudioStreamService::class.java)
-            .setAction(AudioStreamService.ACTION_CONNECT)
+            .setAction(
+                if (pair.second == null) AudioStreamService.ACTION_DISCOVER_CONNECT
+                else AudioStreamService.ACTION_CONNECT
+            )
             .putExtra(AudioStreamService.EXTRA_HOST, pair.first)
             .putExtra(AudioStreamService.EXTRA_TOKEN, pair.second)
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
@@ -245,7 +277,98 @@ class MainActivity : Activity(), AudioStreamService.Listener {
     private fun consumePairingIntent(intent: Intent?) {
         val link = intent?.data?.takeIf { it.scheme == "airwave" && it.host == "pair" } ?: return
         pairingInput.setText(link.toString())
-        pairingInput.post { connect() }
+        pairingInput.post {
+            parsePairingLink(link.toString())?.let { connectToPc(it.first, it.second) }
+        }
+    }
+
+    private fun startDiscovery() {
+        if (!discoveryRunning.compareAndSet(false, true)) return
+        discoveryThread = Thread({
+            try {
+                DatagramSocket(null).use { socket ->
+                    socket.broadcast = true
+                    socket.soTimeout = DISCOVERY_TIMEOUT_MS
+                    socket.receiveBufferSize = DISCOVERY_BUFFER_BYTES
+                    socket.bind(InetSocketAddress(0))
+                    discoverySocket = socket
+                    val request = JSONObject()
+                        .put("type", "discover")
+                        .put("protocol", PROTOCOL)
+                        .toString()
+                        .toByteArray(StandardCharsets.UTF_8)
+                    val broadcast = InetAddress.getByName("255.255.255.255")
+                    val response = ByteArray(DISCOVERY_BUFFER_BYTES)
+                    val packet = DatagramPacket(response, response.size)
+                    while (discoveryRunning.get()) {
+                        socket.send(DatagramPacket(request, request.size, broadcast, CONTROL_PORT))
+                        val receiveUntil = System.currentTimeMillis() + DISCOVERY_INTERVAL_MS
+                        while (discoveryRunning.get() && System.currentTimeMillis() < receiveUntil) {
+                            packet.length = response.size
+                            try {
+                                socket.receive(packet)
+                            } catch (_: SocketTimeoutException) {
+                                continue
+                            }
+                            if (packet.port != CONTROL_PORT) continue
+                            val host = packet.address.hostAddress ?: continue
+                            if (!packet.address.isSiteLocalAddress && !packet.address.isLinkLocalAddress) continue
+                            val json = runCatching {
+                                JSONObject(String(response, 0, packet.length, StandardCharsets.UTF_8))
+                            }.getOrNull() ?: continue
+                            if (json.optString("type") != "server" ||
+                                json.optString("protocol") != PROTOCOL
+                            ) continue
+                            val name = json.optString("name").ifBlank { "Stream App PC" }
+                            Handler(Looper.getMainLooper()).post { showDiscoveredPc(host, name) }
+                        }
+                    }
+                }
+            } catch (error: Exception) {
+                if (discoveryRunning.get()) {
+                    Log.w(TAG, "Local PC discovery stopped", error)
+                    Handler(Looper.getMainLooper()).post {
+                        discoveryHint.text = "Local discovery unavailable. Scan the PC pairing code instead."
+                    }
+                }
+            } finally {
+                discoverySocket = null
+            }
+        }, "stream-app-discovery").apply { isDaemon = true }
+        discoveryThread?.start()
+    }
+
+    private fun stopDiscovery() {
+        discoveryRunning.set(false)
+        discoverySocket?.close()
+        discoverySocket = null
+        discoveryThread?.interrupt()
+        discoveryThread = null
+    }
+
+    private fun showDiscoveredPc(host: String, name: String) {
+        val existingHosts = (0 until nearbyPcs.childCount)
+            .mapNotNull { nearbyPcs.getChildAt(it).tag as? String }
+        if (host in existingHosts) return
+        discoveryHint.text = "Tap a PC to request a private stream."
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(5), 0, dp(5))
+            tag = host
+        }
+        row.addView(
+            label("$name\n$host", 13, WHITE, true),
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        val connect = secondaryButton("Connect")
+        connect.setOnClickListener {
+            connect.isEnabled = false
+            connect.text = "Connecting…"
+            connectToPc(host, null)
+        }
+        row.addView(connect)
+        nearbyPcs.addView(row)
     }
 
     override fun onStatus(state: String, message: String?) {
@@ -257,6 +380,17 @@ class MainActivity : Activity(), AudioStreamService.Listener {
                 else -> "Not connected"
             }
             val connected = state == AudioStreamService.STATE_CONNECTED
+            if (connected) {
+                stopDiscovery()
+                discoveryHint.text = "Connected to this PC. Audio is playing."
+            } else if (state == AudioStreamService.STATE_ERROR) {
+                discoveryHint.text = "Tap a discovered PC to retry."
+                for (index in 0 until nearbyPcs.childCount) {
+                    val button = (nearbyPcs.getChildAt(index) as? LinearLayout)?.getChildAt(1) as? Button
+                    button?.isEnabled = true
+                    button?.text = "Connect"
+                }
+            }
             connectButton.text = if (connected) "Disconnect" else if (state == AudioStreamService.STATE_CONNECTING) "Connecting…" else "Connect and listen"
             connectButton.isEnabled = state != AudioStreamService.STATE_CONNECTING
             connectButton.setOnClickListener {
@@ -325,6 +459,12 @@ class MainActivity : Activity(), AudioStreamService.Listener {
         }
 
     companion object {
+        private const val TAG = "StreamApp"
+        private const val PROTOCOL = "airwave/1"
+        private const val CONTROL_PORT = 45820
+        private const val DISCOVERY_TIMEOUT_MS = 300
+        private const val DISCOVERY_INTERVAL_MS = 2000L
+        private const val DISCOVERY_BUFFER_BYTES = 1500
         private const val REQUEST_NOTIFICATIONS = 17
         private const val WHITE = Color.WHITE
         private const val MUTED = 0xffa6b1c0.toInt()

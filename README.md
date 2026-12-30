@@ -1,9 +1,9 @@
 # Stream App
 
-Stream App sends audio from the default Windows playback device to the Android
-receiver over local Wi-Fi. Rust handles Windows WASAPI capture, Opus encoding,
-and UDP transport. A Kotlin app uses native Android audio and background
-service APIs to receive and play the stream.
+Stream App sends audio from a selected Windows playback device to the Android
+receiver over local Wi-Fi. Rust handles Windows WASAPI loopback capture, Opus
+encoding, and UDP transport. A Kotlin app uses native Android audio and
+background service APIs to receive and play the stream.
 
 ## Run the PC sender
 
@@ -18,9 +18,11 @@ Create a Windows installer with `npm run tauri build`. Windows WebView2 must be
 available on the PC.
 
 The frameless desktop window has custom window controls and separate **Stream**
-and **Connect a phone** tabs. Start streaming, then scan the pairing code from
-the Connect tab with the Android app. The URI contains the local address and
-current session key; treat it like a password. Copy/paste is also available.
+and **Connect a phone** tabs. Select the Windows render output whose sound you
+want to send (including a virtual output, when present), then start streaming.
+The Android app discovers the PC on the local network; tap **Connect** there.
+Scanning the PC's QR code or pasting its pairing link remain fallbacks. The URI
+contains the local address and current session key; treat it like a password.
 
 ## Build and install the Android receiver
 
@@ -52,22 +54,26 @@ still limit background work.
 
 ## Audio and network behavior
 
-- Windows shared-mode WASAPI captures the default playback output at 48 kHz.
-  A 5 ms polling interval avoids a constantly busy capture loop.
-- Opus produces 20 ms stereo frames; encoder complexity is set to 5 and
+- Windows shared-mode WASAPI loopback captures the selected render endpoint at
+  48 kHz stereo float, with shared-mode sample-rate conversion enabled. The UI
+  reports the actual source, packet rate, peak and RMS levels. A silent
+  diagnostic indicates the selected endpoint is not producing audio.
+- Opus produces 20 ms stereo frames; encoder complexity is set to 8 and
   in-band FEC is enabled. The Wi-Fi saver, balanced, and high-fidelity presets
   use 48, 96, and 160 kbps.
 - One UDP datagram per Opus frame avoids TCP head-of-line stalls. UDP can lose
-  packets; the receiver uses sequence numbers and FEC but does not add a larger
-  jitter queue.
+  packets; the receiver uses sequence numbers, one-frame FEC, and a four-frame
+  bounded queue. It drops oldest audio rather than accumulating playback delay.
 - Audio capture begins only after an authorized receiver connects. When its
   heartbeat stops, capture ends and the sender waits without recording.
-- The Android player requests low-latency output and sizes AudioTrack for at
-  least three Opus frames. No end-to-end latency measurement is claimed: that
-  requires a physical phone and PC on the same network. Wi-Fi, device audio
-  routing, and Bluetooth add delay; zero latency is not possible.
-- Neither the session key nor audio is encrypted. Use only on a trusted local
-  network. The pairing URI contains the key.
+- Android requests low-latency AudioTrack output with at least two frames of
+  buffering. Hardware, Wi-Fi jitter, device audio routing, and Bluetooth can
+  add delay; zero latency is not possible. No end-to-end measurement is claimed
+  without a physical phone and PC on the same network.
+- Discovery exposes the PC name only; tapping **Connect** requests a session
+  token for that phone's local address. Audio starts after its authenticated
+  hello. The PC allows one receiver at a time. Neither token nor audio is
+  encrypted, so use only on a trusted private network.
 
 The pairing protocol and binary packet layout are in [PROTOCOL.md](PROTOCOL.md).
 Bundled dependency notices are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

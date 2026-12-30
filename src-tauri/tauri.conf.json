@@ -33,6 +33,6 @@
     "icon": ["icons/icon.ico", "icons/icon.png"],
     "targets": ["nsis"],
     "shortDescription": "Stream PC audio to your phone over Wi-Fi",
-    "category": "Audio"
+    "category": "Music"
   }
 }
