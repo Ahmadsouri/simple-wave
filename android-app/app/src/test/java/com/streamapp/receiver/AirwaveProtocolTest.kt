@@ -1,0 +1,65 @@
+package com.streamapp.receiver
+
+import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Test
+
+class AirwaveProtocolTest {
+    @Test
+    fun parsesDesktopPairingUri() {
+        val token = "0123456789abcdef0123456789abcdef"
+        val link = "airwave://pair?host=192.168.1.8&port=45820&token=$token"
+
+        val pairing = AirwaveProtocol.parsePairingLink(link)
+
+        assertEquals("192.168.1.8", pairing?.host)
+        assertEquals(token, pairing?.token)
+    }
+
+    @Test
+    fun rejectsIncorrectPairingUriAndToken() {
+        assertNull(AirwaveProtocol.parsePairingLink("https://pair?host=192.168.1.8&token=bad"))
+        assertNull(AirwaveProtocol.parsePairingLink("airwave://pair?host=example.com&port=45820&token=bad"))
+        assertNull(AirwaveProtocol.parsePairingLink("airwave://pair?host=192.168.1.8&port=45820&token=bad"))
+    }
+
+    @Test
+    fun parsesThePcBigEndianAudioHeader() {
+        val session = ByteArray(16) { (it + 1).toByte() }
+        val payload = byteArrayOf(0x21, 0x32, 0x43)
+        val packet = ByteBuffer.allocate(AirwaveProtocol.HEADER_SIZE + payload.size)
+            .order(ByteOrder.BIG_ENDIAN)
+            .put("AWV1".toByteArray(StandardCharsets.US_ASCII))
+            .put(1)
+            .put(AirwaveProtocol.HEADER_SIZE.toByte())
+            .putShort(0)
+            .put(session)
+            .putInt(0x10203040)
+            .putInt(0x50607080)
+            .put(payload)
+            .array()
+
+        val frame = AirwaveProtocol.parseAudioPacket(packet, packet.size, session)
+
+        assertEquals(0x10203040L, frame?.sequence)
+        assertEquals(0x50607080L, frame?.timestamp)
+        assertArrayEquals(payload, frame?.payload)
+    }
+
+    @Test
+    fun rejectsShortPacketsAndPacketsFromAnotherSession() {
+        val session = ByteArray(16)
+        val packet = ByteArray(AirwaveProtocol.HEADER_SIZE + 1)
+        "AWV1".toByteArray(StandardCharsets.US_ASCII).copyInto(packet)
+        packet[4] = 1
+        packet[5] = AirwaveProtocol.HEADER_SIZE.toByte()
+
+        assertNull(AirwaveProtocol.parseAudioPacket(packet, AirwaveProtocol.HEADER_SIZE, session))
+        assertNull(AirwaveProtocol.parseAudioPacket(packet, packet.size, ByteArray(16) { 1 }))
+    }
+}

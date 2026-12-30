@@ -1,0 +1,426 @@
+package com.streamapp.receiver
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.os.Binder
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import org.concentus.OpusDecoder
+import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+class AudioStreamService : Service() {
+    interface Listener {
+        fun onStatus(state: String, message: String?)
+    }
+
+    inner class LocalBinder : Binder() {
+        val service: AudioStreamService get() = this@AudioStreamService
+    }
+
+    @Volatile var listener: Listener? = null
+    @Volatile var currentStatus: String = STATE_DISCONNECTED
+        private set
+    @Volatile var currentMessage: String? = null
+        private set
+    @Volatile var currentVolume: Float = DEFAULT_VOLUME
+        private set
+
+    private val binder = LocalBinder()
+    private val worker = Executors.newSingleThreadExecutor()
+    private val running = AtomicBoolean(false)
+    @Volatile private var socket: DatagramSocket? = null
+    @Volatile private var track: AudioTrack? = null
+    @Volatile private var wakeLock: PowerManager.WakeLock? = null
+    private var audioManager: AudioManager? = null
+    private var focusRequest: AudioFocusRequest? = null
+    @Volatile private var hasAudioFocus = false
+    @Volatile private var mutedByFocus = false
+
+    override fun onBind(intent: Intent?): IBinder = binder
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_DISCONNECT -> {
+                stopStreaming()
+                stopSelf()
+            }
+            ACTION_CONNECT -> {
+                val host = intent.getStringExtra(EXTRA_HOST)
+                val token = intent.getStringExtra(EXTRA_TOKEN)
+                if (host.isNullOrBlank() || token.isNullOrBlank()) {
+                    publish(STATE_ERROR, "Pairing details are missing.")
+                    stopSelf()
+                } else if (running.compareAndSet(false, true)) {
+                    startAsForeground()
+                    acquireWakeLock()
+                    publish(STATE_CONNECTING, null)
+                    worker.execute { receive(host, token) }
+                }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    fun setVolume(volume: Float) {
+        currentVolume = volume.coerceIn(0f, 1f)
+        track?.setVolume(currentVolume)
+    }
+
+    private fun receive(host: String, token: String) {
+        var decoder: OpusDecoder? = null
+        try {
+            val peer = InetAddress.getByName(host)
+            if (!peer.isSiteLocalAddress && !peer.isLinkLocalAddress) {
+                throw IllegalArgumentException("Use a PC address on your local Wi-Fi network.")
+            }
+            val udp = DatagramSocket(null).apply {
+                reuseAddress = false
+                soTimeout = SOCKET_POLL_MS
+                receiveBufferSize = RECEIVE_BUFFER_BYTES
+                bind(InetSocketAddress(0))
+            }
+            socket = udp
+            val hello = JSONObject()
+                .put("type", "hello")
+                .put("protocol", PROTOCOL)
+                .put("token", token)
+                .toString()
+                .toByteArray(StandardCharsets.UTF_8)
+            var lastHello = 0L
+            var streamId: ByteArray? = null
+            var expectedSequence: Long? = null
+            var output = ShortArray(FRAME_SAMPLES * CHANNELS)
+            val packetBytes = ByteArray(MAX_DATAGRAM_BYTES)
+            val packet = DatagramPacket(packetBytes, packetBytes.size)
+            val handshakeStarted = System.currentTimeMillis()
+
+            while (running.get()) {
+                val now = System.currentTimeMillis()
+                if (now - lastHello >= HELLO_INTERVAL_MS) {
+                    udp.send(DatagramPacket(hello, hello.size, peer, CONTROL_PORT))
+                    lastHello = now
+                }
+
+                packet.length = packetBytes.size
+                try {
+                    udp.receive(packet)
+                } catch (_: SocketTimeoutException) {
+                    if (decoder == null && System.currentTimeMillis() - handshakeStarted > HANDSHAKE_TIMEOUT_MS) {
+                        throw IllegalStateException("PC did not respond. Check the address, key, and Wi-Fi.")
+                    }
+                    continue
+                }
+                if (!packet.address.equals(peer) || packet.port != CONTROL_PORT) continue
+
+                val length = packet.length
+                if (length >= 2 && packetBytes[0] == '{'.code.toByte()) {
+                    val welcome = JSONObject(String(packetBytes, 0, length, StandardCharsets.UTF_8))
+                    if (welcome.optString("type") != "welcome" ||
+                        welcome.optString("protocol") != PROTOCOL ||
+                        welcome.optString("codec") != "opus" ||
+                        welcome.optInt("sampleRate") != SAMPLE_RATE ||
+                        welcome.optInt("channels") != CHANNELS ||
+                        welcome.optInt("frameDurationMs") != FRAME_DURATION_MS ||
+                        welcome.optInt("streamPort") != CONTROL_PORT
+                    ) {
+                        throw IllegalStateException("The PC sent an unsupported audio stream format.")
+                    }
+                    val sessionHex = welcome.optString("sessionId")
+                    if (!sessionHex.matches(Regex("[0-9a-fA-F]{32}"))) {
+                        throw IllegalStateException("The PC sent an invalid stream session.")
+                    }
+                    streamId = decodeHex(sessionHex)
+                    if (decoder == null) {
+                        requestAudioFocus()
+                        decoder = OpusDecoder(SAMPLE_RATE, CHANNELS)
+                        openAudioTrack()
+                        publish(STATE_CONNECTED, null)
+                    }
+                    continue
+                }
+
+                if (decoder == null) continue
+                val frame = AirwaveProtocol.parseAudioPacket(packetBytes, length, streamId) ?: continue
+                val sequence = frame.sequence
+                val missing = expectedSequence?.let { (sequence - it) and 0xffffffffL } ?: 0L
+                if (missing > 0x7fffffffL) continue
+                if (missing > MAX_RECOVERABLE_GAP) {
+                    decoder.resetState()
+                    expectedSequence = sequence
+                } else if (missing > 0) {
+                    repeat((missing - 1).toInt()) {
+                        val recovered = decoder.decode(null, 0, 0, output, 0, FRAME_SAMPLES, false)
+                        writePcm(output, recovered * CHANNELS)
+                    }
+                }
+
+                val opusPacket = frame.payload
+                val recoveredSamples = decoder.decode(
+                    opusPacket, 0, opusPacket.size, output, 0, FRAME_SAMPLES, missing == 1L
+                )
+                if (missing == 1L) writePcm(output, recoveredSamples * CHANNELS)
+                val sampleCount = decoder.decode(
+                    opusPacket, 0, opusPacket.size, output, 0, FRAME_SAMPLES, false
+                )
+                writePcm(output, sampleCount * CHANNELS)
+                expectedSequence = (sequence + 1) and 0xffffffffL
+            }
+        } catch (error: Exception) {
+            if (running.get()) publish(STATE_ERROR, error.message ?: "Audio connection failed.")
+        } finally {
+            running.set(false)
+            socket?.close()
+            socket = null
+            releasePlayer(decoder)
+            releaseWakeLock()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            if (currentStatus != STATE_ERROR) publish(STATE_DISCONNECTED, null)
+            stopSelf()
+        }
+    }
+
+    private fun openAudioTrack() {
+        val minBytes = AudioTrack.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBytes <= 0) throw IllegalStateException("This phone does not support 48 kHz stereo playback.")
+        val bufferBytes = maxOf(minBytes, FRAME_SAMPLES * CHANNELS * PCM_BYTES * TRACK_BUFFER_FRAMES)
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        val format = AudioFormat.Builder()
+            .setSampleRate(SAMPLE_RATE)
+            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .build()
+        val audioTrack = AudioTrack.Builder()
+            .setAudioAttributes(audioAttributes)
+            .setAudioFormat(format)
+            .setBufferSizeInBytes(bufferBytes)
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .build()
+        if (audioTrack.state != AudioTrack.STATE_INITIALIZED) {
+            audioTrack.release()
+            throw IllegalStateException("Could not open the phone audio output.")
+        }
+        audioTrack.setVolume(currentVolume)
+        audioTrack.play()
+        track = audioTrack
+    }
+
+    private fun writePcm(samples: ShortArray, count: Int) {
+        if (count <= 0 || !hasAudioFocus) return
+        val audioTrack = track ?: return
+        var offset = 0
+        while (offset < count && running.get() && hasAudioFocus) {
+            val written = audioTrack.write(samples, offset, count - offset, AudioTrack.WRITE_BLOCKING)
+            if (written < 0) throw IllegalStateException("Phone audio playback stopped unexpectedly.")
+            offset += written
+        }
+    }
+
+    private fun requestAudioFocus() {
+        val manager = getSystemService(AUDIO_SERVICE) as AudioManager
+        audioManager = manager
+        val listener = AudioManager.OnAudioFocusChangeListener { change ->
+            when (change) {
+                AudioManager.AUDIOFOCUS_GAIN -> {
+                    hasAudioFocus = true
+                    track?.let {
+                        it.setVolume(if (mutedByFocus) currentVolume * 0.2f else currentVolume)
+                        if (it.playState != AudioTrack.PLAYSTATE_PLAYING) it.play()
+                    }
+                    mutedByFocus = false
+                }
+                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                    mutedByFocus = true
+                    track?.setVolume(currentVolume * 0.2f)
+                }
+                AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                    hasAudioFocus = false
+                    track?.pause()
+                }
+            }
+        }
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+            )
+            .setOnAudioFocusChangeListener(listener)
+            .setWillPauseWhenDucked(false)
+            .build()
+        focusRequest = request
+        if (manager.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            throw IllegalStateException("Audio is in use by another app. Try connecting again.")
+        }
+        hasAudioFocus = true
+    }
+
+    private fun releasePlayer(decoder: OpusDecoder?) {
+        runCatching { track?.pause() }
+        runCatching { track?.flush() }
+        runCatching { track?.release() }
+        track = null
+        decoder?.resetState()
+        focusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+        focusRequest = null
+        hasAudioFocus = false
+        audioManager = null
+    }
+
+    private fun stopStreaming() {
+        running.set(false)
+        socket?.close()
+        track?.pause()
+        track?.flush()
+        publish(STATE_DISCONNECTED, null)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    private fun publish(state: String, message: String?) {
+        currentStatus = state
+        currentMessage = message
+        if (running.get()) {
+            (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
+                .notify(NOTIFICATION_ID, buildNotification())
+        }
+        android.os.Handler(mainLooper).post { listener?.onStatus(state, message) }
+    }
+
+    private fun startAsForeground() {
+        startForeground(NOTIFICATION_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+    }
+
+    private fun buildNotification(): Notification =
+        Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("Stream App")
+            .setContentText(
+                if (currentStatus == STATE_CONNECTED) "Playing live audio from your PC"
+                else "Connecting to your PC audio"
+            )
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setOngoing(true)
+            .setCategory(Notification.CATEGORY_TRANSPORT)
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    this, 1, Intent(this, MainActivity::class.java),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            )
+            .addAction(
+                android.R.drawable.ic_media_pause,
+                "Disconnect",
+                PendingIntent.getService(
+                    this, 2, Intent(this, AudioStreamService::class.java).setAction(ACTION_DISCONNECT),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            )
+            .build()
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            val channel = NotificationChannel(
+                CHANNEL_ID, "Live PC audio", NotificationManager.IMPORTANCE_LOW
+            ).apply { description = "Keeps the PC audio receiver active while you listen." }
+            (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
+                .createNotificationChannel(channel)
+        }
+    }
+
+    private fun acquireWakeLock() {
+        val manager = getSystemService(POWER_SERVICE) as PowerManager
+        wakeLock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "StreamApp:audio")
+            .also { it.acquire() }
+    }
+
+    private fun releaseWakeLock() {
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
+    }
+
+    override fun onDestroy() {
+        running.set(false)
+        socket?.close()
+        socket = null
+        releasePlayer(null)
+        releaseWakeLock()
+        worker.shutdownNow()
+        super.onDestroy()
+    }
+
+    companion object {
+        const val ACTION_CONNECT = "com.streamapp.receiver.CONNECT"
+        const val ACTION_DISCONNECT = "com.streamapp.receiver.DISCONNECT"
+        const val EXTRA_HOST = "host"
+        const val EXTRA_TOKEN = "token"
+        const val STATE_DISCONNECTED = "disconnected"
+        const val STATE_CONNECTING = "connecting"
+        const val STATE_CONNECTED = "connected"
+        const val STATE_ERROR = "error"
+
+        private const val PROTOCOL = "airwave/1"
+        private const val CONTROL_PORT = 45820
+        private const val SAMPLE_RATE = 48_000
+        private const val CHANNELS = 2
+        private const val FRAME_SAMPLES = 960
+        private const val FRAME_DURATION_MS = 20
+        private const val MAX_DATAGRAM_BYTES = 1500
+        private const val RECEIVE_BUFFER_BYTES = 256 * 1024
+        private const val SOCKET_POLL_MS = 500
+        private const val HELLO_INTERVAL_MS = 2000L
+        private const val HANDSHAKE_TIMEOUT_MS = 15_000L
+        private const val MAX_RECOVERABLE_GAP = 50L
+        private const val PCM_BYTES = 2
+        private const val TRACK_BUFFER_FRAMES = 3
+        private const val DEFAULT_VOLUME = 0.8f
+        private const val CHANNEL_ID = "live_pc_audio"
+        private const val NOTIFICATION_ID = 45820
+
+        fun startService(context: Context, host: String, token: String) {
+            val intent = Intent(context, AudioStreamService::class.java)
+                .setAction(ACTION_CONNECT)
+                .putExtra(EXTRA_HOST, host)
+                .putExtra(EXTRA_TOKEN, token)
+            if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
+        }
+
+        private fun decodeHex(value: String): ByteArray =
+            ByteArray(value.length / 2) { index ->
+                value.substring(index * 2, index * 2 + 2).toInt(16).toByte()
+            }
+    }
+}

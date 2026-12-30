@@ -1,5 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import QRCode from "qrcode";
 
 const $ = (id) => document.getElementById(id);
 const startButton = $("start-button");
@@ -11,10 +13,32 @@ const sessionKey = $("session-key");
 const networkState = $("network-state");
 const copyAddress = $("copy-address");
 const copyKey = $("copy-key");
+const copyPairLink = $("copy-pair-link");
 const toast = $("toast");
 let running = false;
 let selectedBitrate = 96000;
 let toastTimer;
+
+const desktopWindow = getCurrentWindow();
+$("minimize-window").addEventListener("click", () => desktopWindow.minimize());
+$("maximize-window").addEventListener("click", () => desktopWindow.toggleMaximize());
+$("close-window").addEventListener("click", () => desktopWindow.close());
+
+const tabs = [
+  { button: $("tab-stream"), panel: $("stream-view") },
+  { button: $("tab-connect"), panel: $("connect-view") },
+];
+tabs.forEach(({ button, panel }) => {
+  button.addEventListener("click", () => {
+    tabs.forEach(({ button: itemButton, panel: itemPanel }) => {
+      const active = itemPanel === panel;
+      itemButton.classList.toggle("active", active);
+      itemButton.setAttribute("aria-selected", String(active));
+      itemPanel.hidden = !active;
+      itemPanel.classList.toggle("active", active);
+    });
+  });
+});
 
 function setStatus(kind, title, subtitle) {
   statusDot.className = `status-dot ${kind}`;
@@ -53,6 +77,7 @@ async function copyValue(value, label) {
 
 copyAddress.addEventListener("click", () => copyValue(address.dataset.copy, "PC address"));
 copyKey.addEventListener("click", () => copyValue(sessionKey.dataset.copy, "Session key"));
+copyPairLink.addEventListener("click", () => copyValue(copyPairLink.dataset.copy, "Pairing link"));
 
 startButton.addEventListener("click", async () => {
   startButton.disabled = true;
@@ -63,6 +88,10 @@ startButton.addEventListener("click", async () => {
       sessionKey.textContent = "Start a stream to create a key";
       sessionKey.dataset.copy = "";
       copyKey.disabled = true;
+      copyPairLink.disabled = true;
+      copyPairLink.dataset.copy = "";
+      $("pairing-qr-wrap").hidden = true;
+      $("pairing-qr").getContext("2d").clearRect(0, 0, 144, 144);
       startButton.classList.remove("streaming");
       startButton.innerHTML = '<span class="button-icon">▶</span> Start streaming';
       setStatus("", "Ready when you are", "Audio capture stays off until someone connects.");
@@ -72,6 +101,19 @@ startButton.addEventListener("click", async () => {
       sessionKey.textContent = result.sessionKey;
       sessionKey.dataset.copy = result.sessionKey;
       copyKey.disabled = false;
+      copyPairLink.dataset.copy = `airwave://pair?host=${encodeURIComponent(result.address)}&port=45820&token=${encodeURIComponent(result.sessionKey)}`;
+      copyPairLink.disabled = false;
+      $("pairing-qr-wrap").hidden = true;
+      try {
+        await QRCode.toCanvas($("pairing-qr"), copyPairLink.dataset.copy, {
+          width: 144,
+          margin: 1,
+          color: { dark: "#111a25", light: "#ffffff" },
+        });
+        $("pairing-qr-wrap").hidden = false;
+      } catch (error) {
+        showToast(`Could not create pairing code: ${String(error)}`);
+      }
       startButton.classList.add("streaming");
       startButton.innerHTML = '<span class="button-icon">■</span> Stop streaming';
       setStatus("waiting", "Waiting for your phone", "Stream is ready. Audio starts when a receiver joins.");

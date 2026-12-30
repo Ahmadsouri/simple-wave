@@ -3,6 +3,9 @@
 /node_modules/
 /src-tauri/target/
 /src-tauri/gen/
+/android-app/.gradle/
+/android-app/**/build/
+/android-app/local.properties
 
 # Local environment and editor state
 .env
@@ -11,5 +14,7 @@
 .idea/
 .vscode/
 *.log
+*.jks
+*.keystore
 Thumbs.db
 Desktop.ini

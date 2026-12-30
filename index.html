@@ -4,41 +4,38 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#0b1018" />
-    <title>Stream App · PC audio</title>
+    <title>Stream App</title>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
     <div class="app-shell">
-      <header class="topbar">
-        <a class="brand" href="#" aria-label="Stream App home">
+      <header class="topbar" data-tauri-drag-region>
+        <a class="brand" href="#" aria-label="Stream App home" data-tauri-drag-region>
           <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
-          <span class="brand-name">Stream App</span>
+          <span class="brand-name" data-tauri-drag-region>Stream App</span>
         </a>
+        <div class="topbar-caption" data-tauri-drag-region>PC AUDIO · LOCAL NETWORK</div>
         <div class="topbar-right">
           <span class="local-pill"><span class="tiny-dot"></span> Local network only</span>
-          <button class="icon-button" id="help-button" aria-label="About Stream App">?</button>
+          <button class="window-button" id="minimize-window" aria-label="Minimize">−</button>
+          <button class="window-button" id="maximize-window" aria-label="Maximize">□</button>
+          <button class="window-button close-button" id="close-window" aria-label="Close">×</button>
         </div>
       </header>
 
       <main>
-        <section class="hero">
-          <div class="hero-copy">
-            <div class="eyebrow"><span class="eyebrow-line"></span> YOUR PERSONAL AUDIO BRIDGE</div>
-            <h1>Sound travels<br />with you<span class="heading-period">.</span></h1>
-            <p>Send the audio playing on this PC to your phone over Wi-Fi.<br class="desktop-break" />
-              No accounts. No cloud. Just your local network.</p>
+        <div class="page-heading">
+          <div><div class="eyebrow"><span class="eyebrow-line"></span> YOUR PERSONAL AUDIO BRIDGE</div>
+            <h1>Sound travels with you<span class="heading-period">.</span></h1>
+            <p>Play PC audio on your phone over Wi-Fi. No accounts, no cloud.</p>
           </div>
-          <div class="sound-orbit" aria-hidden="true">
-            <div class="orbit orbit-one"></div>
-            <div class="orbit orbit-two"></div>
-            <div class="orbit orbit-three"></div>
-            <div class="orbit-core"><span class="orbit-glyph">♪</span></div>
-            <span class="orbit-spark spark-one"></span><span class="orbit-spark spark-two"></span>
-            <span class="orbit-spark spark-three"></span>
-          </div>
-        </section>
-
-        <section class="dashboard" aria-label="Stream controls">
+          <div class="sound-orbit" aria-hidden="true"><div class="orbit orbit-one"></div><div class="orbit orbit-two"></div><div class="orbit-core">♪</div></div>
+        </div>
+        <nav class="tabs" aria-label="App pages">
+          <button class="tab-button active" id="tab-stream" role="tab" aria-selected="true" aria-controls="stream-view">Stream</button>
+          <button class="tab-button" id="tab-connect" role="tab" aria-selected="false" aria-controls="connect-view">Connect a phone</button>
+        </nav>
+        <section class="page-view active" id="stream-view" role="tabpanel" aria-labelledby="tab-stream">
           <article class="card setup-card">
             <div class="card-heading">
               <div>
@@ -76,7 +73,8 @@
               <button class="start-button" id="start-button"><span class="button-icon">▶</span> Start streaming</button>
             </div>
           </article>
-
+        </section>
+        <section class="page-view" id="connect-view" role="tabpanel" aria-labelledby="tab-connect" hidden>
           <article class="card connect-card">
             <div class="card-heading connect-heading">
               <div>
@@ -97,19 +95,20 @@
               <div class="copy-row"><code id="session-key">Start a stream to create a key</code><button class="copy-button" id="copy-key" disabled>Copy</button></div>
               <div class="key-note">Only share this key with the device you want to connect.</div>
             </div>
-
+            <div class="pair-action">
+              <div class="pairing-qr-wrap" id="pairing-qr-wrap" hidden>
+                <canvas id="pairing-qr" aria-label="Scan this pairing code with the Stream App on your phone"></canvas>
+                <div><strong>Scan to connect</strong><p>Open Stream App on your phone and scan this code. It fills in the PC details for you.</p></div>
+              </div>
+              <div><strong>Pair in one step</strong><p>You can also copy the link and paste it in the Android app.</p></div>
+              <button class="start-button pair-button" id="copy-pair-link" disabled>Copy pairing link</button>
+            </div>
             <div class="connect-footer"><span class="lock-icon">▣</span> Local network only · Audio isn’t encrypted yet.</div>
           </article>
         </section>
-
-        <section class="how-it-works">
-          <div class="how-icon">✳</div>
-          <div><strong>Ready for your receiver</strong><p>Start the PC stream now. Once the Android receiver is available, enter this address and session key to listen live.</p></div>
-          <span class="future-badge">PHONE APP · COMING LATER</span>
-        </section>
       </main>
 
-      <footer class="app-footer"><span>AIRWAVE FOR WINDOWS</span><span class="footer-separator">·</span><span id="footer-version">PRIVATE BY DESIGN</span></footer>
+      <footer class="app-footer"><span>STREAM APP FOR WINDOWS</span><span class="footer-separator">·</span><span>PRIVATE BY DESIGN</span></footer>
     </div>
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
     <script type="module" src="/src/main.js"></script>

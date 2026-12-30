@@ -13,11 +13,13 @@
     "windows": [
       {
         "title": "Stream App · PC audio",
-        "width": 1120,
-        "height": 820,
-        "minWidth": 900,
-        "minHeight": 740,
+        "width": 1360,
+        "height": 900,
+        "minWidth": 960,
+        "minHeight": 680,
         "resizable": true,
+        "decorations": false,
+        "shadow": true,
         "center": true,
         "backgroundColor": "#0b1018"
       }
