@@ -20,6 +20,13 @@ let running = false;
 let selectedBitrate = 96000;
 let toastTimer;
 
+deviceSelect.addEventListener("change", () => {
+  const selectedDevice = deviceSelect.selectedOptions[0];
+  if (selectedDevice) {
+    $("device-hint").textContent = `Captures audio from ${selectedDevice.textContent}.`;
+  }
+});
+
 const desktopWindow = getCurrentWindow();
 $("minimize-window").addEventListener("click", () => desktopWindow.minimize());
 $("maximize-window").addEventListener("click", async () => {
@@ -35,7 +42,7 @@ function updateMaximizeButton() {
 }
 updateMaximizeButton();
 desktopWindow.onResized(updateMaximizeButton);
-$(".topbar").addEventListener("dblclick", (event) => {
+document.querySelector(".topbar").addEventListener("dblclick", (event) => {
   if (!event.target.closest("button, a")) desktopWindow.toggleMaximize();
 });
 
@@ -110,6 +117,10 @@ startButton.addEventListener("click", async () => {
     if (running) {
       await invoke("stop_stream");
       running = false;
+      deviceSelect.disabled = false;
+      document.querySelectorAll(".quality-option").forEach((option) => {
+        option.disabled = false;
+      });
       sessionKey.textContent = "Start a stream to create a key";
       sessionKey.dataset.copy = "";
       copyKey.disabled = true;
@@ -126,6 +137,10 @@ startButton.addEventListener("click", async () => {
         deviceId: deviceSelect.value,
       });
       running = true;
+      deviceSelect.disabled = true;
+      document.querySelectorAll(".quality-option").forEach((option) => {
+        option.disabled = true;
+      });
       sessionKey.textContent = result.sessionKey;
       sessionKey.dataset.copy = result.sessionKey;
       copyKey.disabled = false;
