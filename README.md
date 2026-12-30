@@ -62,18 +62,22 @@ still limit background work.
   in-band FEC is enabled. The Wi-Fi saver, balanced, and high-fidelity presets
   use 48, 96, and 160 kbps.
 - One UDP datagram per Opus frame avoids TCP head-of-line stalls. UDP can lose
-  packets; the receiver uses sequence numbers, one-frame FEC, and a four-frame
+  packets; the receiver uses sequence numbers, one-frame FEC, and a three-frame
   bounded queue. It drops oldest audio rather than accumulating playback delay.
 - Audio capture begins only after an authorized receiver connects. When its
   heartbeat stops, capture ends and the sender waits without recording.
 - Android requests low-latency AudioTrack output with at least two frames of
-  buffering. Hardware, Wi-Fi jitter, device audio routing, and Bluetooth can
-  add delay; zero latency is not possible. No end-to-end measurement is claimed
-  without a physical phone and PC on the same network.
-- Discovery exposes the PC name only; tapping **Connect** requests a session
-  token for that phone's local address. Audio starts after its authenticated
-  hello. The PC allows one receiver at a time. Neither token nor audio is
-  encrypted, so use only on a trusted private network.
+  buffering and a low-latency Wi-Fi lock while connected. The receiver reports
+  packet loss, FEC recovery, queue drops, output buffer capacity, and underruns.
+  Hardware, Wi-Fi jitter, device audio routing, and Bluetooth can add delay;
+  zero latency is not possible. No end-to-end measurement is claimed without a
+  physical phone and PC on the same network.
+- Discovery exposes the PC name only; tapping **Connect** creates a one-time
+  encrypted session. The PC allows one receiver at a time. Audio uses
+  AES-256-GCM; control uses encrypted, authenticated messages. Scanned pairing
+  authenticates the PC using the token without sending the token over UDP.
+  Discovery pairing does not authenticate the PC against an active attacker
+  on the LAN, so use it only on a trusted private network.
 
 The pairing protocol and binary packet layout are in [PROTOCOL.md](PROTOCOL.md).
 Bundled dependency notices are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

@@ -375,7 +375,9 @@ class MainActivity : Activity(), AudioStreamService.Listener {
         runOnUiThread {
             status.text = when (state) {
                 AudioStreamService.STATE_CONNECTING -> "Connecting to PC…"
-                AudioStreamService.STATE_CONNECTED -> "Connected · Playing PC audio"
+                AudioStreamService.STATE_CONNECTED ->
+                    if (message.isNullOrBlank()) "Connected · Playing PC audio"
+                    else "Connected · Playing PC audio\n$message"
                 AudioStreamService.STATE_ERROR -> message ?: "Could not connect"
                 else -> "Not connected"
             }
@@ -390,6 +392,9 @@ class MainActivity : Activity(), AudioStreamService.Listener {
                     button?.isEnabled = true
                     button?.text = "Connect"
                 }
+                startDiscovery()
+            } else if (state == AudioStreamService.STATE_DISCONNECTED) {
+                startDiscovery()
             }
             connectButton.text = if (connected) "Disconnect" else if (state == AudioStreamService.STATE_CONNECTING) "Connecting…" else "Connect and listen"
             connectButton.isEnabled = state != AudioStreamService.STATE_CONNECTING
@@ -460,7 +465,7 @@ class MainActivity : Activity(), AudioStreamService.Listener {
 
     companion object {
         private const val TAG = "StreamApp"
-        private const val PROTOCOL = "airwave/1"
+        private const val PROTOCOL = "airwave/2"
         private const val CONTROL_PORT = 45820
         private const val DISCOVERY_TIMEOUT_MS = 300
         private const val DISCOVERY_INTERVAL_MS = 2000L

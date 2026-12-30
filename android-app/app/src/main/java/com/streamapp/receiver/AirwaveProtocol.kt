@@ -10,9 +10,16 @@ internal object AirwaveProtocol {
     const val HEADER_SIZE = 32
     private const val SESSION_ID_SIZE = 16
     private const val MAX_OPUS_BYTES = 1275
+    private const val GCM_TAG_SIZE = 16
 
     data class Pairing(val host: String, val token: String)
-    data class AudioFrame(val sequence: Long, val timestamp: Long, val payload: ByteArray)
+    data class AudioFrame(
+        val sessionId: ByteArray,
+        val sequence: Long,
+        val timestamp: Long,
+        val header: ByteArray,
+        val payload: ByteArray
+    )
 
     fun parsePairingLink(value: String): Pairing? = runCatching {
         val uri = URI(value.trim())
@@ -37,12 +44,15 @@ internal object AirwaveProtocol {
     }.getOrNull()
 
     fun parseAudioPacket(data: ByteArray, length: Int, expectedSessionId: ByteArray?): AudioFrame? {
-        if (length <= HEADER_SIZE || length > data.size || length - HEADER_SIZE > MAX_OPUS_BYTES) return null
+        if (length <= HEADER_SIZE + GCM_TAG_SIZE ||
+            length > data.size ||
+            length - HEADER_SIZE - GCM_TAG_SIZE > MAX_OPUS_BYTES
+        ) return null
         if (data[0] != 'A'.code.toByte() ||
             data[1] != 'W'.code.toByte() ||
             data[2] != 'V'.code.toByte() ||
-            data[3] != '1'.code.toByte() ||
-            data[4].toInt() != 1 ||
+            data[3] != '2'.code.toByte() ||
+            data[4].toInt() != 2 ||
             data[5].toInt() != HEADER_SIZE
         ) return null
 
@@ -54,7 +64,13 @@ internal object AirwaveProtocol {
             if (expectedSessionId == null || !sessionId.contentEquals(expectedSessionId)) return null
             val sequence = header.int.toLong() and 0xffffffffL
             val timestamp = header.int.toLong() and 0xffffffffL
-            AudioFrame(sequence, timestamp, data.copyOfRange(HEADER_SIZE, length))
+            AudioFrame(
+                sessionId,
+                sequence,
+                timestamp,
+                data.copyOfRange(0, HEADER_SIZE),
+                data.copyOfRange(HEADER_SIZE, length)
+            )
         }.getOrNull()
     }
 }

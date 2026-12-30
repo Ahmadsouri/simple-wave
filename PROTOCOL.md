@@ -1,71 +1,85 @@
 # Stream App LAN audio protocol
 
-The PC sender listens for UDP control messages on port `45820` while its user
-has started a stream. The Android app broadcasts a `discover` request over the
-local network every two seconds. The PC replies to the requesting address with
-its name, but no key:
+The PC sender listens for UDP control messages on port `45820` only while the
+user has started a stream. Android broadcasts a metadata-only discovery request
+on the local network every two seconds. Discovering a PC does not pair or start
+audio; the user must tap **Connect** on the phone, and streaming remains off
+until the user starts it on the PC.
 
 ```json
-{"type":"discover","protocol":"airwave/1"}
-{"type":"server","protocol":"airwave/1","name":"<PC name>"}
+{"type":"discover","protocol":"airwave/2"}
+{"type":"server","protocol":"airwave/2","name":"<PC name>"}
 ```
 
-The user taps a discovered PC in Android to explicitly request pairing. The PC
-returns its current 128-bit session token only to that phone's UDP address:
+## Pairing and session keys
+
+The receiver creates an ephemeral P-256 ECDH key pair and a random client
+nonce, then sends its uncompressed public point as lowercase hexadecimal. The
+PC replies with its own ephemeral point and a random 128-bit session ID. Both
+derive the same 256-bit key using HKDF-SHA256 over the ECDH secret, with the
+session ID as salt and `airwave/2 audio and control` as context.
 
 ```json
-{"type":"pair","protocol":"airwave/1"}
-{"type":"paired","protocol":"airwave/1","token":"<session key>"}
+{"type":"pair","protocol":"airwave/2","clientPublicKey":"<130 hex chars>","clientNonce":"<32 hex chars>","tokenProof":"<optional HMAC-SHA256>"}
+{"type":"paired","protocol":"airwave/2","serverPublicKey":"<130 hex chars>","sessionId":"<32 hex chars>","auth":"<HMAC-SHA256>","tokenAuth":"<optional HMAC-SHA256>"}
 ```
 
-The receiver can still use the `airwave://pair` URI from the PC's QR code or
-copy button. Keep that link private because its key is a bearer credential.
+When the user scans or pastes the PC pairing URI, the receiver proves
+possession of its 128-bit pairing token with HMAC-SHA256; the token itself is
+never sent over UDP. That proof is carried in `tokenProof` on the pair request.
+The PC's response includes `tokenAuth`, which authenticates the PC to that
+receiver. Discovery pairing has no pre-shared identity, so it encrypts against
+passive observers but does not authenticate the PC against an active
+local-network attacker. Use discovery only on a trusted private network and
+connect to the expected PC.
 
-The receiver binds an ephemeral UDP port and sends the JSON hello below from
-that same port. The PC replies to it and sends audio back to that port:
+After pairing, `hello` messages keep the stream alive. All control payloads
+after the pairing exchange are AES-GCM encrypted and authenticated using the
+derived session key, inside this UDP JSON envelope:
 
 ```json
-{"type":"hello","protocol":"airwave/1","token":"<session key shown by the PC>"}
+{"type":"secure","protocol":"airwave/2","controlNonce":"<24 hex chars>","ciphertext":"<hex AES-GCM ciphertext and tag>"}
 ```
 
-The receiver repeats `hello` every 2 seconds to keep the session alive. A
-successful pair request reserves the receiver for 20 seconds; only that
-address can activate its token during the reservation. The sender responds
-with a JSON `welcome` containing the codec, sample rate,
-channel count, frame duration, selected bitrate, FEC settings, stream port, and
-session identifier. Only one receiver is streamed to at a time.
+The encrypted `welcome` contains codec settings and the session ID; it also
+includes an HMAC-SHA256 proof. Only one receiver can stream at a time. Pairing
+reservations expire after 20 seconds and a receiver heartbeat timeout stops
+capture.
 
-```json
-{"type":"welcome","protocol":"airwave/1","codec":"opus","sampleRate":48000,"channels":2,"frameDurationMs":20,"bitrateBps":96000,"fec":true,"packetLossTargetPercent":5,"streamPort":45820,"sessionId":"<hex session id>"}
-```
+The URI remains `airwave://pair?host=<local-address>&port=45820&token=<token>`.
+Keep it private like a password. The version 2 wire protocol is not compatible
+with version 1; update the PC and Android apps together.
 
-## Audio datagram
+## Encrypted audio datagram
 
-All integer fields in the header are unsigned, big-endian, and the header is 32
-bytes. The Opus payload follows immediately after the header.
+The header is 32 bytes. All integer fields are unsigned, big-endian. It is
+authenticated as AES-GCM additional data. The encrypted Opus payload is
+followed by its 16-byte authentication tag.
 
 | Offset | Size | Meaning |
 | --- | --- | --- |
-| 0 | 4 | ASCII magic `AWV1` |
-| 4 | 1 | Protocol version (`1`) |
+| 0 | 4 | ASCII magic `AWV2` |
+| 4 | 1 | Protocol version (`2`) |
 | 5 | 1 | Header size (`32`) |
 | 6 | 2 | Flags (currently `0`) |
-| 8 | 16 | Opaque session ID bytes |
+| 8 | 16 | Opaque session ID |
 | 24 | 4 | Sequence number, incremented per frame |
 | 28 | 4 | Presentation timestamp in 48 kHz samples |
-| 32 | variable | One Opus frame, 20 ms, stereo, 48 kHz |
+| 32 | variable | AES-256-GCM encrypted Opus frame and 16-byte tag |
 
-The sender enables Opus in-band FEC. The Android app uses sequence numbers and
-FEC to recover one missing frame when a following packet arrives. Decoding and
-blocking AudioTrack writes run on separate threads. A four-frame bounded queue
-drops the oldest audio under sustained output backpressure instead of building
-unbounded latency; losses beyond four frames reset the decoder rather than
-playing a long catch-up sequence. AudioTrack requests Android's low-latency
-mode and at least two frames of buffer, although Android devices may choose a
-larger hardware buffer. Short Wi-Fi jitter may still cause gaps; adaptive
-bitrate and loss feedback are deferred.
+The 96-bit GCM nonce is the first eight session-ID bytes followed by the
+sequence number. Each session derives a new key and random session ID, so a
+nonce is not reused under the same key. The receiver authenticates and decrypts
+each datagram before passing its Opus payload to the decoder.
 
-The session key and audio are not encrypted. A device on the same LAN can
-observe or spoof UDP traffic, request a token while streaming is active, or
-disrupt playback. Pair only on a trusted private network, do not share the QR
-code or pairing URI, and stop the PC stream when not using it.
+## Audio and latency behavior
+
+Windows shared-mode WASAPI loopback captures the selected active render
+endpoint at 48 kHz stereo float with shared-mode sample-rate conversion.
+Opus produces 20 ms stereo frames with in-band FEC. UDP avoids TCP
+head-of-line stalls. The Android receiver uses the sequence number and FEC to
+recover a single lost frame, a three-frame bounded playback queue, and
+low-latency `AudioTrack` output. It reports received/lost/FEC-recovered frames,
+queue drops, output buffer capacity, and underruns. These are diagnostics, not
+an end-to-end latency measurement; Wi-Fi, device audio hardware, and Bluetooth
+can add delay.

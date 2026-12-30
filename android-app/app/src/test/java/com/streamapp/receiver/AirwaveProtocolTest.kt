@@ -1,6 +1,5 @@
 package com.streamapp.receiver
 
-import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
@@ -31,32 +30,34 @@ class AirwaveProtocolTest {
     @Test
     fun parsesThePcBigEndianAudioHeader() {
         val session = ByteArray(16) { (it + 1).toByte() }
-        val payload = byteArrayOf(0x21, 0x32, 0x43)
-        val packet = ByteBuffer.allocate(AirwaveProtocol.HEADER_SIZE + payload.size)
+        val encryptedPayload = ByteArray(19) { it.toByte() }
+        val packet = ByteBuffer.allocate(AirwaveProtocol.HEADER_SIZE + encryptedPayload.size)
             .order(ByteOrder.BIG_ENDIAN)
-            .put("AWV1".toByteArray(StandardCharsets.US_ASCII))
-            .put(1)
+            .put("AWV2".toByteArray(StandardCharsets.US_ASCII))
+            .put(2)
             .put(AirwaveProtocol.HEADER_SIZE.toByte())
             .putShort(0)
             .put(session)
             .putInt(0x10203040)
             .putInt(0x50607080)
-            .put(payload)
+            .put(encryptedPayload)
             .array()
 
         val frame = AirwaveProtocol.parseAudioPacket(packet, packet.size, session)
 
         assertEquals(0x10203040L, frame?.sequence)
         assertEquals(0x50607080L, frame?.timestamp)
-        assertArrayEquals(payload, frame?.payload)
+        assertArrayEquals(session, frame?.sessionId)
+        assertArrayEquals(packet.copyOfRange(0, AirwaveProtocol.HEADER_SIZE), frame?.header)
+        assertArrayEquals(encryptedPayload, frame?.payload)
     }
 
     @Test
     fun rejectsShortPacketsAndPacketsFromAnotherSession() {
         val session = ByteArray(16)
-        val packet = ByteArray(AirwaveProtocol.HEADER_SIZE + 1)
-        "AWV1".toByteArray(StandardCharsets.US_ASCII).copyInto(packet)
-        packet[4] = 1
+        val packet = ByteArray(AirwaveProtocol.HEADER_SIZE + 17)
+        "AWV2".toByteArray(StandardCharsets.US_ASCII).copyInto(packet)
+        packet[4] = 2
         packet[5] = AirwaveProtocol.HEADER_SIZE.toByte()
 
         assertNull(AirwaveProtocol.parseAudioPacket(packet, AirwaveProtocol.HEADER_SIZE, session))

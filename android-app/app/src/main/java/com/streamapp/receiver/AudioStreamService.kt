@@ -17,6 +17,7 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.net.wifi.WifiManager
 import org.concentus.OpusDecoder
 import org.json.JSONObject
 import java.net.DatagramPacket
@@ -27,6 +28,7 @@ import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.concurrent.Executors
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
@@ -50,12 +52,13 @@ class AudioStreamService : Service() {
 
     private val binder = LocalBinder()
     private val worker = Executors.newSingleThreadExecutor()
-    private val playbackQueue = ArrayBlockingQueue<ShortArray>(PLAYBACK_QUEUE_FRAMES)
+    private val playbackQueue = ArrayBlockingQueue<ShortArray>(PLAYBACK_QUEUE_CAPACITY)
     private val running = AtomicBoolean(false)
     @Volatile private var socket: DatagramSocket? = null
     @Volatile private var track: AudioTrack? = null
     @Volatile private var playbackThread: Thread? = null
     @Volatile private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile private var wifiLock: WifiManager.WifiLock? = null
     private var audioManager: AudioManager? = null
     private var focusRequest: AudioFocusRequest? = null
     @Volatile private var hasAudioFocus = false
@@ -105,7 +108,7 @@ class AudioStreamService : Service() {
 
     fun setVolume(volume: Float) {
         currentVolume = volume.coerceIn(0f, 1f)
-        track?.setVolume(currentVolume)
+        track?.setVolume(if (mutedByFocus) currentVolume * 0.2f else currentVolume)
     }
 
     private fun receive(host: String, token: String?) {
@@ -122,29 +125,61 @@ class AudioStreamService : Service() {
                 bind(InetSocketAddress(0))
             }
             socket = udp
-            var lastHello = 0L
-            var sessionToken = token
+            val clientPairing = AirwaveCrypto.createClientPairing()
+            val tokenProof = token?.let {
+                AirwaveCrypto.tokenPairProof(it, clientPairing.publicKey, clientPairing.nonce)
+            }
+            var lastHandshake = 0L
             var streamId: ByteArray? = null
+            var streamIdHex: String? = null
+            var streamKey: ByteArray? = null
             var expectedSequence: Long? = null
             val output = ShortArray(FRAME_SAMPLES * CHANNELS)
             val packetBytes = ByteArray(MAX_DATAGRAM_BYTES)
             val packet = DatagramPacket(packetBytes, packetBytes.size)
             val handshakeStarted = System.currentTimeMillis()
+            var lastControlResponse = 0L
+            var lastStatsAt = handshakeStarted
+            var receivedFrames = 0L
+            var lostFrames = 0L
+            var recoveredFrames = 0L
+            var queueDrops = 0L
+            var invalidFrames = 0L
 
             while (running.get()) {
                 val now = System.currentTimeMillis()
-                if (now - lastHello >= HELLO_INTERVAL_MS) {
-                    val control = if (sessionToken == null) {
-                        JSONObject().put("type", "pair").put("protocol", PROTOCOL)
+                if (now - lastHandshake >= HELLO_INTERVAL_MS) {
+                    val control = if (streamKey == null) {
+                        val pair = JSONObject()
+                            .put("type", "pair")
+                            .put("protocol", PROTOCOL)
+                            .put("clientPublicKey", clientPairing.publicKey)
+                            .put("clientNonce", clientPairing.nonce)
+                        if (tokenProof != null) pair.put("tokenProof", tokenProof)
+                        pair
                     } else {
+                        val activeSessionId = streamIdHex ?: continue
                         JSONObject()
                             .put("type", "hello")
                             .put("protocol", PROTOCOL)
-                            .put("token", sessionToken)
+                            .put("sessionId", activeSessionId)
+                            .put("auth", AirwaveCrypto.controlAuth(streamKey!!, "hello", activeSessionId))
                     }
-                    val bytes = control.toString().toByteArray(StandardCharsets.UTF_8)
+                    val plaintext = control.toString().toByteArray(StandardCharsets.UTF_8)
+                    val bytes = if (streamKey == null) {
+                        plaintext
+                    } else {
+                        val encrypted = AirwaveCrypto.encryptControlMessage(streamKey!!, plaintext)
+                        JSONObject()
+                            .put("type", "secure")
+                            .put("protocol", PROTOCOL)
+                            .put("controlNonce", encrypted.nonce)
+                            .put("ciphertext", encrypted.ciphertext)
+                            .toString()
+                            .toByteArray(StandardCharsets.UTF_8)
+                    }
                     udp.send(DatagramPacket(bytes, bytes.size, peer, CONTROL_PORT))
-                    lastHello = now
+                    lastHandshake = now
                 }
 
                 packet.length = packetBytes.size
@@ -154,28 +189,83 @@ class AudioStreamService : Service() {
                     if (decoder == null && System.currentTimeMillis() - handshakeStarted > HANDSHAKE_TIMEOUT_MS) {
                         throw IllegalStateException("PC did not respond. Check the address, key, and Wi-Fi.")
                     }
+                    if (decoder != null &&
+                        System.currentTimeMillis() - lastControlResponse > SERVER_TIMEOUT_MS
+                    ) {
+                        throw IllegalStateException("The PC stopped responding. Tap Connect to retry.")
+                    }
                     continue
                 }
                 if (!packet.address.equals(peer) || packet.port != CONTROL_PORT) continue
 
                 val length = packet.length
                 if (length >= 2 && packetBytes[0] == '{'.code.toByte()) {
-                    val welcome = JSONObject(String(packetBytes, 0, length, StandardCharsets.UTF_8))
+                    var welcome = runCatching {
+                        JSONObject(String(packetBytes, 0, length, StandardCharsets.UTF_8))
+                    }.getOrNull() ?: continue
                     if (welcome.optString("protocol") != PROTOCOL) continue
+                    if (welcome.optString("type") == "secure") {
+                        val key = streamKey ?: continue
+                        val plaintext = runCatching {
+                            AirwaveCrypto.decryptControlMessage(
+                                key,
+                                welcome.optString("controlNonce"),
+                                welcome.optString("ciphertext")
+                            )
+                        }.getOrNull() ?: continue
+                        welcome = runCatching {
+                            JSONObject(String(plaintext, StandardCharsets.UTF_8))
+                        }.getOrNull() ?: continue
+                    }
                     when (welcome.optString("type")) {
                         "error" -> throw IllegalStateException(
-                            if (welcome.optString("reason") == "busy")
-                                "This PC is already connected to another phone."
-                            else "The PC rejected the pairing request."
+                            when (welcome.optString("reason")) {
+                                "busy" -> "This PC is already connected to another phone."
+                                "unauthorized" -> "The pairing link is invalid or expired."
+                                else -> "The PC rejected the pairing request."
+                            }
                         )
                         "paired" -> {
-                            val issuedToken = welcome.optString("token")
-                            if (sessionToken == null &&
-                                issuedToken.matches(Regex("[0-9a-fA-F]{32}"))
-                            ) {
-                                sessionToken = issuedToken
-                                lastHello = 0L
+                            val serverPublicKey = welcome.optString("serverPublicKey")
+                            val receivedSessionId = welcome.optString("sessionId")
+                            if (!serverPublicKey.matches(Regex("[0-9a-fA-F]{130}")) ||
+                                !receivedSessionId.matches(Regex("[0-9a-fA-F]{32}"))
+                            ) continue
+                            val key = AirwaveCrypto.deriveStreamKey(
+                                clientPairing.keyPair.private,
+                                serverPublicKey,
+                                receivedSessionId
+                            )
+                            val responseAuth = AirwaveCrypto.pairingResponseAuth(
+                                key,
+                                receivedSessionId,
+                                clientPairing.nonce,
+                                serverPublicKey
+                            )
+                            if (!MessageDigest.isEqual(
+                                    responseAuth.toByteArray(StandardCharsets.US_ASCII),
+                                    welcome.optString("auth").toByteArray(StandardCharsets.US_ASCII)
+                                )
+                            ) continue
+                            if (token != null) {
+                                val tokenAuth = AirwaveCrypto.tokenPairingResponseAuth(
+                                    token,
+                                    receivedSessionId,
+                                    clientPairing.nonce,
+                                    serverPublicKey
+                                )
+                                if (!MessageDigest.isEqual(
+                                        tokenAuth.toByteArray(StandardCharsets.US_ASCII),
+                                        welcome.optString("tokenAuth")
+                                            .toByteArray(StandardCharsets.US_ASCII)
+                                    )
+                                ) continue
                             }
+                            streamKey = key
+                            streamIdHex = receivedSessionId.lowercase()
+                            streamId = decodeHex(receivedSessionId)
+                            lastControlResponse = System.currentTimeMillis()
+                            lastHandshake = 0L
                             continue
                         }
                     }
@@ -190,42 +280,78 @@ class AudioStreamService : Service() {
                         throw IllegalStateException("The PC sent an unsupported audio stream format.")
                     }
                     val sessionHex = welcome.optString("sessionId")
-                    if (!sessionHex.matches(Regex("[0-9a-fA-F]{32}"))) {
+                    val key = streamKey ?: continue
+                    val activeSessionId = streamIdHex ?: continue
+                    if (!sessionHex.matches(Regex("[0-9a-fA-F]{32}")) ||
+                        !sessionHex.equals(activeSessionId, ignoreCase = true) ||
+                        !AirwaveCrypto.verifyControlAuth(
+                            key,
+                            "welcome",
+                            activeSessionId,
+                            welcome.optString("auth")
+                        )
+                    ) {
                         throw IllegalStateException("The PC sent an invalid stream session.")
                     }
-                    streamId = decodeHex(sessionHex)
+                    lastControlResponse = System.currentTimeMillis()
                     if (decoder == null) {
                         requestAudioFocus()
                         decoder = OpusDecoder(SAMPLE_RATE, CHANNELS)
                         openAudioTrack()
-                        publish(STATE_CONNECTED, null)
+                        publish(STATE_CONNECTED, "Securely connected · encrypted audio")
                     }
                     continue
                 }
 
+                val key = streamKey ?: continue
                 if (decoder == null) continue
                 val frame = AirwaveProtocol.parseAudioPacket(packetBytes, length, streamId) ?: continue
+                val opusPacket = runCatching { AirwaveCrypto.decryptAudioPacket(key, frame) }
+                    .getOrNull()
+                if (opusPacket == null) {
+                    invalidFrames++
+                    continue
+                }
                 val sequence = frame.sequence
                 val missing = expectedSequence?.let { (sequence - it) and 0xffffffffL } ?: 0L
                 if (missing > 0x7fffffffL) continue
+                receivedFrames++
+                lostFrames += missing
                 if (missing > MAX_RECOVERABLE_GAP) {
                     playbackQueue.clear()
                     decoder.resetState()
                     expectedSequence = sequence
                 }
 
-                val opusPacket = frame.payload
                 if (missing == 1L) {
                     val recoveredSamples = decoder.decode(
                         opusPacket, 0, opusPacket.size, output, 0, FRAME_SAMPLES, true
                     )
-                    enqueuePcm(output, recoveredSamples * CHANNELS)
+                    if (enqueuePcm(output, recoveredSamples * CHANNELS)) queueDrops++
+                    recoveredFrames++
                 }
                 val sampleCount = decoder.decode(
                     opusPacket, 0, opusPacket.size, output, 0, FRAME_SAMPLES, false
                 )
-                enqueuePcm(output, sampleCount * CHANNELS)
+                if (enqueuePcm(output, sampleCount * CHANNELS)) queueDrops++
                 expectedSequence = (sequence + 1) and 0xffffffffL
+
+                if (now - lastStatsAt >= STATS_INTERVAL_MS) {
+                    val trackStats = track
+                    val bufferMs = trackStats?.bufferSizeInFrames
+                        ?.times(1000)
+                        ?.div(SAMPLE_RATE)
+                        ?: 0
+                    val underruns = trackStats?.underrunCount ?: 0
+                    publish(
+                        STATE_CONNECTED,
+                        "Rx $receivedFrames · lost $lostFrames · FEC $recoveredFrames · " +
+                            "queue drops $queueDrops · output buffer cap ${bufferMs}ms · " +
+                            "underruns $underruns · invalid $invalidFrames",
+                        updateNotification = false
+                    )
+                    lastStatsAt = now
+                }
             }
         } catch (error: Exception) {
             if (running.get()) publish(STATE_ERROR, error.message ?: "Audio connection failed.")
@@ -278,13 +404,15 @@ class AudioStreamService : Service() {
         }
     }
 
-    private fun enqueuePcm(samples: ShortArray, count: Int) {
-        if (count <= 0) return
+    private fun enqueuePcm(samples: ShortArray, count: Int): Boolean {
+        if (count <= 0) return false
         val frame = if (count == samples.size) samples.copyOf() else samples.copyOf(count)
         if (!playbackQueue.offer(frame)) {
-        playbackQueue.poll()
-        playbackQueue.offer(frame)
+            playbackQueue.poll()
+            playbackQueue.offer(frame)
+            return true
         }
+        return false
     }
 
     private fun playbackLoop(audioTrack: AudioTrack) {
@@ -376,10 +504,10 @@ class AudioStreamService : Service() {
         stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
-    private fun publish(state: String, message: String?) {
+    private fun publish(state: String, message: String?, updateNotification: Boolean = true) {
         currentStatus = state
         currentMessage = message
-        if (running.get()) {
+        if (running.get() && updateNotification) {
             (getSystemService(NOTIFICATION_SERVICE) as NotificationManager)
                 .notify(NOTIFICATION_ID, buildNotification())
         }
@@ -430,11 +558,21 @@ class AudioStreamService : Service() {
         val manager = getSystemService(POWER_SERVICE) as PowerManager
         wakeLock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "StreamApp:audio")
             .also { it.acquire() }
+        val wifiManager = getSystemService(WIFI_SERVICE) as WifiManager
+        wifiLock = wifiManager.createWifiLock(
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
+            "StreamApp:audio-wifi"
+        ).also {
+            it.setReferenceCounted(false)
+            it.acquire()
+        }
     }
 
     private fun releaseWakeLock() {
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
+        wifiLock?.let { if (it.isHeld) it.release() }
+        wifiLock = null
     }
 
     override fun onDestroy() {
@@ -458,7 +596,6 @@ class AudioStreamService : Service() {
         const val STATE_CONNECTED = "connected"
         const val STATE_ERROR = "error"
 
-        private const val PROTOCOL = "airwave/1"
         private const val CONTROL_PORT = 45820
         private const val SAMPLE_RATE = 48_000
         private const val CHANNELS = 2
@@ -469,10 +606,13 @@ class AudioStreamService : Service() {
         private const val SOCKET_POLL_MS = 500
         private const val HELLO_INTERVAL_MS = 2000L
         private const val HANDSHAKE_TIMEOUT_MS = 15_000L
+        private const val SERVER_TIMEOUT_MS = 10_000L
+        private const val STATS_INTERVAL_MS = 5_000L
         private const val MAX_RECOVERABLE_GAP = 4L
         private const val PCM_BYTES = 2
-        private const val PLAYBACK_QUEUE_FRAMES = 4
+        private const val PLAYBACK_QUEUE_CAPACITY = 3
         private const val DEFAULT_VOLUME = 0.8f
+        private const val PROTOCOL = "airwave/2"
         private const val CHANNEL_ID = "live_pc_audio"
         private const val NOTIFICATION_ID = 45820
 

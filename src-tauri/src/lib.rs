@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
+mod crypto;
+
 const PORT: u16 = 45_820;
+const PROTOCOL: &str = "airwave/2";
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
 const FRAME_SAMPLES: usize = 960;
@@ -62,6 +65,8 @@ struct StreamStatus {
 struct StreamStats {
     rate_kbps: u32,
     packets: u64,
+    capture_drops: u64,
+    discontinuities: u64,
     source: String,
     peak_dbfs: f32,
     rms_dbfs: f32,
@@ -72,7 +77,13 @@ struct ControlMessage {
     #[serde(rename = "type")]
     kind: String,
     protocol: String,
-    token: Option<String>,
+    client_public_key: Option<String>,
+    client_nonce: Option<String>,
+    token_proof: Option<String>,
+    session_id: Option<String>,
+    auth: Option<String>,
+    control_nonce: Option<String>,
+    ciphertext: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -90,7 +101,11 @@ struct PairingResponse {
     #[serde(rename = "type")]
     kind: &'static str,
     protocol: &'static str,
-    token: String,
+    server_public_key: String,
+    session_id: String,
+    auth: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_auth: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -108,6 +123,17 @@ struct WelcomeMessage {
     packet_loss_target_percent: u8,
     stream_port: u16,
     session_id: String,
+    auth: String,
+}
+
+struct PendingPair {
+    peer: SocketAddr,
+    client_public_key: String,
+    client_nonce: String,
+    server_public_key: String,
+    session_id: [u8; 16],
+    stream_key: [u8; 32],
+    token_authenticated: bool,
 }
 
 #[tauri::command]
@@ -263,15 +289,10 @@ fn is_supported_bitrate(bitrate: u32) -> bool {
 
 fn parse_control(payload: &[u8]) -> Option<ControlMessage> {
     let message = serde_json::from_slice::<ControlMessage>(payload).ok()?;
-    if message.protocol != "airwave/1" {
+    if message.protocol != PROTOCOL {
         return None;
     }
     Some(message)
-}
-
-fn parse_authorized_control(payload: &[u8], session_key: &str) -> Option<ControlMessage> {
-    let message = parse_control(payload)?;
-    (message.token.as_deref() == Some(session_key)).then_some(message)
 }
 
 fn spawn_server(
@@ -303,22 +324,43 @@ fn serve_connections(
     let mut last_seen = Instant::now();
     let mut capture_stop: Option<Arc<AtomicBool>> = None;
     let mut capture_worker: Option<JoinHandle<Result<(), String>>> = None;
-    let mut session_id = [0_u8; 16];
-    let mut reserved_peer: Option<SocketAddr> = None;
+    let mut pending_pair: Option<PendingPair> = None;
     let mut reservation_deadline = Instant::now();
     let mut packet = [0_u8; 1500];
 
     while !stop.load(Ordering::Relaxed) {
         match socket.recv_from(&mut packet) {
             Ok((length, peer)) => {
-                let Some(message) = parse_control(&packet[..length]) else {
+                let Some(mut message) = parse_control(&packet[..length]) else {
                     continue;
                 };
+
+                if message.kind == "secure" {
+                    let Some(pending) = pending_pair.as_ref().filter(|pair| pair.peer == peer)
+                    else {
+                        continue;
+                    };
+                    let (Some(nonce), Some(ciphertext)) = (
+                        message.control_nonce.as_deref(),
+                        message.ciphertext.as_deref(),
+                    ) else {
+                        continue;
+                    };
+                    let Some(plaintext) =
+                        crypto::decrypt_control_message(&pending.stream_key, nonce, ciphertext)
+                    else {
+                        continue;
+                    };
+                    let Some(decoded) = parse_control(&plaintext) else {
+                        continue;
+                    };
+                    message = decoded;
+                }
 
                 if message.kind == "discover" {
                     let response = DiscoveryResponse {
                         kind: "server",
-                        protocol: "airwave/1",
+                        protocol: PROTOCOL,
                         name: computer_name(),
                     };
                     if let Ok(response) = serde_json::to_vec(&response) {
@@ -328,18 +370,100 @@ fn serve_connections(
                 }
 
                 if message.kind == "pair" {
-                    if receiver.is_some_and(|active| active != peer)
-                        || reserved_peer.is_some_and(|reserved| reserved != peer)
+                    let (Some(client_public_key), Some(client_nonce)) = (
+                        message.client_public_key.as_deref(),
+                        message.client_nonce.as_deref(),
+                    ) else {
+                        continue;
+                    };
+                    if client_public_key.len() != 130 || client_nonce.len() != 32 {
+                        let _ = send_control_error(&socket, peer, "invalid_pairing");
+                        continue;
+                    }
+                    let same_pair = pending_pair.as_ref().is_some_and(|pending| {
+                        pending.peer == peer
+                            && pending.client_public_key == client_public_key
+                            && pending.client_nonce == client_nonce
+                    });
+                    let token_authenticated = if let Some(proof) = message.token_proof.as_deref() {
+                        if !crypto::verify_token_pair_proof(
+                            &session_key,
+                            client_public_key,
+                            client_nonce,
+                            proof,
+                        ) {
+                            let _ = send_control_error(&socket, peer, "unauthorized");
+                            continue;
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    if (receiver.is_some_and(|active| active != peer)
+                        || pending_pair
+                            .as_ref()
+                            .is_some_and(|pending| pending.peer != peer))
+                        || (receiver == Some(peer) && !same_pair)
                     {
                         let _ = send_control_error(&socket, peer, "busy");
                         continue;
                     }
-                    reserved_peer = Some(peer);
+                    if same_pair
+                        && pending_pair
+                            .as_ref()
+                            .is_some_and(|pending| pending.token_authenticated)
+                        && !token_authenticated
+                    {
+                        let _ = send_control_error(&socket, peer, "unauthorized");
+                        continue;
+                    }
+                    if !same_pair {
+                        let mut new_session_id = [0_u8; 16];
+                        rand::thread_rng().fill_bytes(&mut new_session_id);
+                        let pairing =
+                            match crypto::create_server_pairing(client_public_key, &new_session_id)
+                            {
+                                Ok(pairing) => pairing,
+                                Err(error) => {
+                                    let _ = send_control_error(&socket, peer, "invalid_pairing");
+                                    emit_status(&app, "error", Some(error));
+                                    continue;
+                                }
+                            };
+                        pending_pair = Some(PendingPair {
+                            peer,
+                            client_public_key: client_public_key.to_string(),
+                            client_nonce: client_nonce.to_string(),
+                            server_public_key: pairing.public_key,
+                            session_id: new_session_id,
+                            stream_key: pairing.stream_key,
+                            token_authenticated,
+                        });
+                    }
                     reservation_deadline = Instant::now() + Duration::from_secs(20);
+                    let pending = pending_pair
+                        .as_ref()
+                        .expect("pairing state was initialized");
                     let response = PairingResponse {
                         kind: "paired",
-                        protocol: "airwave/1",
-                        token: session_key.clone(),
+                        protocol: PROTOCOL,
+                        server_public_key: pending.server_public_key.clone(),
+                        session_id: encode_hex(&pending.session_id),
+                        auth: crypto::pairing_response_auth(
+                            &pending.stream_key,
+                            &encode_hex(&pending.session_id),
+                            &pending.client_nonce,
+                            &pending.server_public_key,
+                        ),
+                        token_auth: pending.token_authenticated.then(|| {
+                            crypto::token_pairing_response_auth(
+                                &session_key,
+                                &encode_hex(&pending.session_id),
+                                &pending.client_nonce,
+                                &pending.server_public_key,
+                            )
+                            .expect("active session key is a valid hex token")
+                        }),
                     };
                     if let Ok(response) = serde_json::to_vec(&response) {
                         let _ = socket.send_to(&response, peer);
@@ -347,21 +471,34 @@ fn serve_connections(
                     continue;
                 }
 
-                let Some(message) = parse_authorized_control(&packet[..length], &session_key)
-                else {
+                let Some(pending) = pending_pair.as_ref() else {
                     continue;
                 };
+                let session_id_hex = encode_hex(&pending.session_id);
+                if pending.peer != peer
+                    || message.session_id.as_deref() != Some(session_id_hex.as_str())
+                    || !message.auth.as_deref().is_some_and(|auth| {
+                        crypto::verify_control_auth(
+                            &pending.stream_key,
+                            &message.kind,
+                            &session_id_hex,
+                            auth,
+                        )
+                    })
+                    || !matches!(message.kind.as_str(), "hello" | "ping")
+                {
+                    continue;
+                }
                 if message.kind == "hello" && receiver.is_none() {
-                    if reserved_peer.is_some_and(|reserved| reserved != peer) {
+                    if Instant::now() >= reservation_deadline {
+                        pending_pair = None;
                         continue;
                     }
-                    if reserved_peer == Some(peer) {
-                        reserved_peer = None;
-                    }
-                    rand::thread_rng().fill_bytes(&mut session_id);
+                    let session_id = pending.session_id;
+                    let stream_key = pending.stream_key;
                     let welcome = WelcomeMessage {
                         kind: "welcome",
-                        protocol: "airwave/1",
+                        protocol: PROTOCOL,
                         codec: "opus",
                         sample_rate: SAMPLE_RATE,
                         channels: CHANNELS as u8,
@@ -370,13 +507,12 @@ fn serve_connections(
                         fec: true,
                         packet_loss_target_percent: 5,
                         stream_port: PORT,
-                        session_id: encode_hex(&session_id),
+                        session_id: session_id_hex.clone(),
+                        auth: crypto::control_auth(&stream_key, "welcome", &session_id_hex),
                     };
-                    if let Ok(response) = serde_json::to_vec(&welcome) {
-                        if let Err(error) = socket.send_to(&response, peer) {
-                            emit_status(&app, "error", Some(error.to_string()));
-                            continue;
-                        }
+                    if let Err(error) = send_secure_control(&socket, peer, &stream_key, &welcome) {
+                        emit_status(&app, "error", Some(error.to_string()));
+                        continue;
                     }
 
                     let Ok(audio_socket) = socket.try_clone() else {
@@ -400,6 +536,7 @@ fn serve_connections(
                                 peer,
                                 bitrate,
                                 worker_session_id,
+                                stream_key,
                                 capture_device_id,
                                 thread_stop.clone(),
                                 app_for_capture.clone(),
@@ -431,7 +568,7 @@ fn serve_connections(
                     if message.kind == "hello" {
                         let welcome = WelcomeMessage {
                             kind: "welcome",
-                            protocol: "airwave/1",
+                            protocol: PROTOCOL,
                             codec: "opus",
                             sample_rate: SAMPLE_RATE,
                             channels: CHANNELS as u8,
@@ -440,11 +577,14 @@ fn serve_connections(
                             fec: true,
                             packet_loss_target_percent: 5,
                             stream_port: PORT,
-                            session_id: encode_hex(&session_id),
+                            session_id: session_id_hex.clone(),
+                            auth: crypto::control_auth(
+                                &pending.stream_key,
+                                "welcome",
+                                &session_id_hex,
+                            ),
                         };
-                        if let Ok(response) = serde_json::to_vec(&welcome) {
-                            let _ = socket.send_to(&response, peer);
-                        }
+                        let _ = send_secure_control(&socket, peer, &pending.stream_key, &welcome);
                     }
                 }
             }
@@ -459,18 +599,20 @@ fn serve_connections(
             }
         }
 
-        if reserved_peer.is_some() && Instant::now() >= reservation_deadline {
-            reserved_peer = None;
+        if receiver.is_none() && pending_pair.is_some() && Instant::now() >= reservation_deadline {
+            pending_pair = None;
         }
 
         if receiver.is_some() && last_seen.elapsed() > HEARTBEAT_TIMEOUT {
             stop_capture(&mut capture_stop, &mut capture_worker);
             receiver = None;
+            pending_pair = None;
             emit_status(&app, "waiting", None);
         } else if capture_worker.as_ref().is_some_and(JoinHandle::is_finished) {
             let result = capture_worker.take().and_then(|worker| worker.join().ok());
             capture_stop = None;
             receiver = None;
+            pending_pair = None;
             if let Some(Err(error)) = result {
                 emit_status(&app, "error", Some(error));
             } else {
@@ -486,10 +628,24 @@ fn serve_connections(
 fn send_control_error(socket: &UdpSocket, peer: SocketAddr, error: &str) -> std::io::Result<()> {
     let response = serde_json::json!({
         "type": "error",
-        "protocol": "airwave/1",
+        "protocol": PROTOCOL,
         "reason": error
     });
     socket.send_to(response.to_string().as_bytes(), peer)?;
+    Ok(())
+}
+
+fn send_secure_control(
+    socket: &UdpSocket,
+    peer: SocketAddr,
+    stream_key: &[u8; 32],
+    message: &impl Serialize,
+) -> std::io::Result<()> {
+    let plaintext = serde_json::to_vec(message)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let packet = crypto::encrypt_control_message(stream_key, &plaintext)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?;
+    socket.send_to(&packet, peer)?;
     Ok(())
 }
 
@@ -517,6 +673,7 @@ fn capture_and_stream(
     receiver: SocketAddr,
     bitrate: u32,
     session_id: [u8; 16],
+    stream_key: [u8; 32],
     device_id: String,
     stop: Arc<AtomicBool>,
     app: AppHandle,
@@ -576,6 +733,8 @@ fn capture_and_stream(
     let mut sequence = 0_u32;
     let mut timestamp = 0_u32;
     let mut total_packets = 0_u64;
+    let mut capture_drops = 0_u64;
+    let mut discontinuities = 0_u64;
     let mut peak_linear = 0.0_f32;
     let mut sum_squares = 0.0_f64;
     let mut measured_samples = 0_u64;
@@ -587,43 +746,48 @@ fn capture_and_stream(
         .map_err(|error| format!("Could not start Windows audio capture: {error}"))?;
 
     while !stop.load(Ordering::Relaxed) {
-        capture
+        let buffer_info = capture
             .read_from_device_to_deque(&mut queue)
             .map_err(|error| format!("Could not read PC audio: {error}"))?;
+        if buffer_info.flags.data_discontinuity || buffer_info.flags.timestamp_error {
+            capture_drops += (queue.len() / FRAME_BYTES) as u64;
+            queue.clear();
+            discontinuities += 1;
+            encoder
+                .reset_state()
+                .map_err(|error| format!("Could not recover after a capture gap: {error}"))?;
+        }
 
-        if queue.len() > FRAME_BYTES * 5 {
+        if queue.len() > FRAME_BYTES * 4 {
             let discard = (queue.len() - FRAME_BYTES * 2) / FRAME_BYTES * FRAME_BYTES;
+            capture_drops += (discard / FRAME_BYTES) as u64;
             queue.drain(..discard);
+            encoder
+                .reset_state()
+                .map_err(|error| format!("Could not recover after a capture backlog: {error}"))?;
         }
 
         while queue.len() >= FRAME_BYTES {
-            for byte in &mut pcm_bytes {
-                *byte = queue.pop_front().unwrap_or_default();
+            for (target, source) in pcm_bytes.iter_mut().zip(queue.drain(..FRAME_BYTES)) {
+                *target = source;
             }
-            for (index, sample) in samples.iter_mut().enumerate() {
-                let offset = index * 4;
-                let value = f32::from_le_bytes([
-                    pcm_bytes[offset],
-                    pcm_bytes[offset + 1],
-                    pcm_bytes[offset + 2],
-                    pcm_bytes[offset + 3],
-                ]);
-                let value = if value.is_finite() {
-                    value.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                };
-                *sample = value;
+            convert_capture_frame(&pcm_bytes, &mut samples)?;
+            for value in &samples {
                 peak_linear = peak_linear.max(value.abs());
-                sum_squares += f64::from(value) * f64::from(value);
+                sum_squares += f64::from(*value) * f64::from(*value);
                 measured_samples += 1;
             }
 
             let encoded_length = encoder
                 .encode(&samples, FRAME_SAMPLES, &mut encoded)
                 .map_err(|error| format!("Opus could not encode a PC audio frame: {error}"))?;
-            let audio_packet =
-                create_audio_packet(session_id, sequence, timestamp, &encoded[..encoded_length]);
+            let audio_packet = create_audio_packet(
+                stream_key,
+                session_id,
+                sequence,
+                timestamp,
+                &encoded[..encoded_length],
+            )?;
             socket
                 .send_to(&audio_packet, receiver)
                 .map_err(|error| format!("Could not send audio over Wi-Fi: {error}"))?;
@@ -638,6 +802,8 @@ fn capture_and_stream(
                     StreamStats {
                         rate_kbps: (bytes_in_window.saturating_mul(8) / 1000) as u32,
                         packets: total_packets,
+                        capture_drops,
+                        discontinuities,
                         source: source_name.clone(),
                         peak_dbfs: linear_to_dbfs(peak_linear),
                         rms_dbfs: linear_to_dbfs(
@@ -668,22 +834,29 @@ fn linear_to_dbfs(linear: f32) -> f32 {
     }
 }
 
+fn convert_capture_frame(bytes: &[u8], samples: &mut [f32]) -> Result<(), String> {
+    if bytes.len() != samples.len() * 4 {
+        return Err("Windows returned an unexpected audio sample format.".to_string());
+    }
+    for (chunk, sample) in bytes.chunks_exact(4).zip(samples) {
+        let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        *sample = if value.is_finite() {
+            value.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+    Ok(())
+}
+
 fn create_audio_packet(
+    stream_key: [u8; 32],
     session_id: [u8; 16],
     sequence: u32,
     timestamp: u32,
     opus_payload: &[u8],
-) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(PACKET_HEADER_SIZE + opus_payload.len());
-    packet.extend_from_slice(b"AWV1");
-    packet.push(1);
-    packet.push(PACKET_HEADER_SIZE as u8);
-    packet.extend_from_slice(&0_u16.to_be_bytes());
-    packet.extend_from_slice(&session_id);
-    packet.extend_from_slice(&sequence.to_be_bytes());
-    packet.extend_from_slice(&timestamp.to_be_bytes());
-    packet.extend_from_slice(opus_payload);
-    packet
+) -> Result<Vec<u8>, String> {
+    crypto::encrypt_audio_packet(&stream_key, &session_id, sequence, timestamp, opus_payload)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -701,16 +874,22 @@ mod tests {
     #[test]
     fn audio_packet_has_versioned_header_and_preserves_opus_payload() {
         let session_id = [7; 16];
+        let stream_key = [9; 32];
         let payload = [0x11, 0x22, 0x33];
-        let packet = create_audio_packet(session_id, 0x1020_3040, 0x5060_7080, &payload);
+        let packet =
+            create_audio_packet(stream_key, session_id, 0x1020_3040, 0x5060_7080, &payload)
+                .unwrap();
 
-        assert_eq!(&packet[0..4], b"AWV1");
-        assert_eq!(packet[4], 1);
+        assert_eq!(&packet[0..4], b"AWV2");
+        assert_eq!(packet[4], 2);
         assert_eq!(packet[5], PACKET_HEADER_SIZE as u8);
         assert_eq!(&packet[8..24], &session_id);
         assert_eq!(&packet[24..28], &0x1020_3040_u32.to_be_bytes());
         assert_eq!(&packet[28..32], &0x5060_7080_u32.to_be_bytes());
-        assert_eq!(&packet[32..], &payload);
+        assert_eq!(
+            crypto::decrypt_audio_packet(&stream_key, &session_id, 0x1020_3040, &packet),
+            Some(payload.to_vec())
+        );
     }
 
     #[test]
@@ -727,16 +906,28 @@ mod tests {
     }
 
     #[test]
-    fn control_messages_require_the_protocol_and_current_session_key() {
-        let hello = br#"{"type":"hello","protocol":"airwave/1","token":"secret"}"#;
-        let wrong_key = br#"{"type":"hello","protocol":"airwave/1","token":"other"}"#;
-        let wrong_protocol = br#"{"type":"hello","protocol":"other","token":"secret"}"#;
+    fn control_messages_require_the_current_protocol() {
+        let hello = br#"{"type":"hello","protocol":"airwave/2"}"#;
+        let wrong_protocol = br#"{"type":"hello","protocol":"airwave/1"}"#;
 
         assert_eq!(
-            parse_authorized_control(hello, "secret").map(|message| message.kind),
+            parse_control(hello).map(|message| message.kind),
             Some("hello".to_string())
         );
-        assert!(parse_authorized_control(wrong_key, "secret").is_none());
-        assert!(parse_authorized_control(wrong_protocol, "secret").is_none());
+        assert!(parse_control(wrong_protocol).is_none());
+    }
+
+    #[test]
+    fn capture_float_conversion_clamps_and_replaces_non_finite_samples() {
+        let input = [-1.5_f32, 0.5, f32::NAN, f32::INFINITY]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut samples = [0.0; 4];
+
+        convert_capture_frame(&input, &mut samples).unwrap();
+
+        assert_eq!(samples, [-1.0, 0.5, 0.0, 0.0]);
+        assert!(convert_capture_frame(&input[..input.len() - 1], &mut samples).is_err());
     }
 }

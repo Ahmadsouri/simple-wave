@@ -22,13 +22,19 @@ let toastTimer;
 
 const desktopWindow = getCurrentWindow();
 $("minimize-window").addEventListener("click", () => desktopWindow.minimize());
-$("maximize-window").addEventListener("click", () => desktopWindow.toggleMaximize());
-$("close-window").addEventListener("click", () => desktopWindow.close());
-$(".topbar").addEventListener("pointerdown", (event) => {
-  if (event.button === 0 && !event.target.closest("button, a")) {
-    desktopWindow.startDragging();
-  }
+$("maximize-window").addEventListener("click", async () => {
+  await desktopWindow.toggleMaximize();
+  updateMaximizeButton();
 });
+$("close-window").addEventListener("click", () => desktopWindow.close());
+function updateMaximizeButton() {
+  desktopWindow.isMaximized().then((maximized) => {
+    $("maximize-window").textContent = maximized ? "❐" : "□";
+    $("maximize-window").setAttribute("aria-label", maximized ? "Restore" : "Maximize");
+  });
+}
+updateMaximizeButton();
+desktopWindow.onResized(updateMaximizeButton);
 $(".topbar").addEventListener("dblclick", (event) => {
   if (!event.target.closest("button, a")) desktopWindow.toggleMaximize();
 });
@@ -192,7 +198,7 @@ async function initializeDesktop() {
     });
 
     await listen("stream-stats", ({ payload }) => {
-      $("device-hint").textContent = `${payload.source} · ${payload.rateKbps} kb/s · peak ${payload.peakDbfs.toFixed(0)} dBFS · RMS ${payload.rmsDbfs.toFixed(0)} dBFS`;
+      $("device-hint").textContent = `${payload.source} · ${payload.rateKbps} kb/s · peak ${payload.peakDbfs.toFixed(0)} dBFS · RMS ${payload.rmsDbfs.toFixed(0)} dBFS · capture drops ${payload.captureDrops} · gaps ${payload.discontinuities}`;
     });
   } catch (error) {
     address.textContent = "Network address unavailable";
