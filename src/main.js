@@ -16,14 +16,58 @@ const copyKey = $("copy-key");
 const copyPairLink = $("copy-pair-link");
 const toast = $("toast");
 const deviceSelect = $("device-select");
+const previousDevice = $("previous-device");
+const nextDevice = $("next-device");
+const refreshDevices = $("refresh-devices");
+const devicePosition = $("device-position");
+const updateDialog = $("update-dialog");
+const updateMessage = $("update-message");
+const updateNote = $("update-note");
 let running = false;
 let selectedBitrate = 96000;
 let toastTimer;
+let audioDevices = [];
+let pendingUpdate = null;
 
 deviceSelect.addEventListener("change", () => {
   const selectedDevice = deviceSelect.selectedOptions[0];
   if (selectedDevice) {
     $("device-hint").textContent = `Captures audio from ${selectedDevice.textContent}.`;
+  }
+  updateDeviceControls();
+});
+
+function updateDeviceControls() {
+  const index = audioDevices.findIndex((device) => device.id === deviceSelect.value);
+  devicePosition.textContent = audioDevices.length
+    ? `${index + 1} of ${audioDevices.length} outputs`
+    : "No outputs found";
+  const canCycle = !running && audioDevices.length > 1;
+  previousDevice.disabled = !canCycle;
+  nextDevice.disabled = !canCycle;
+  refreshDevices.disabled = running;
+}
+
+function stepDevice(direction) {
+  if (audioDevices.length < 2 || running) return;
+  const index = audioDevices.findIndex((device) => device.id === deviceSelect.value);
+  const next = (index + direction + audioDevices.length) % audioDevices.length;
+  deviceSelect.value = audioDevices[next].id;
+  deviceSelect.dispatchEvent(new Event("change"));
+}
+
+previousDevice.addEventListener("click", () => stepDevice(-1));
+nextDevice.addEventListener("click", () => stepDevice(1));
+refreshDevices.addEventListener("click", async () => {
+  refreshDevices.disabled = true;
+  try {
+    await loadAudioDevices();
+    showToast("Audio outputs refreshed");
+  } catch (error) {
+    $("device-hint").textContent = `Could not refresh audio outputs: ${String(error)}`;
+    showToast("Could not refresh audio outputs");
+  } finally {
+    updateDeviceControls();
   }
 });
 
@@ -44,6 +88,14 @@ updateMaximizeButton();
 desktopWindow.onResized(updateMaximizeButton);
 document.querySelector(".topbar").addEventListener("dblclick", (event) => {
   if (!event.target.closest("button, a")) desktopWindow.toggleMaximize();
+});
+
+document.querySelectorAll(".card").forEach((card) => {
+  card.addEventListener("pointermove", (event) => {
+    const bounds = card.getBoundingClientRect();
+    card.style.setProperty("--glow-x", `${event.clientX - bounds.left}px`);
+    card.style.setProperty("--glow-y", `${event.clientY - bounds.top}px`);
+  });
 });
 
 const tabs = [
@@ -75,6 +127,19 @@ function showToast(message) {
   toastTimer = setTimeout(() => toast.classList.remove("visible"), 2200);
 }
 
+function setRunningControls(isRunning) {
+  running = isRunning;
+  deviceSelect.disabled = isRunning;
+  document.querySelectorAll(".quality-option").forEach((option) => {
+    option.disabled = isRunning;
+  });
+  updateDeviceControls();
+  startButton.classList.toggle("streaming", isRunning);
+  startButton.innerHTML = isRunning
+    ? '<span class="button-icon">■</span> Stop stream'
+    : '<span class="button-icon">▶</span> Start stream';
+}
+
 function invokeWithTimeout(command, args = {}, timeoutMs = 5000) {
   let timer;
   return Promise.race([
@@ -97,6 +162,68 @@ document.querySelectorAll(".quality-option").forEach((button) => {
   });
 });
 
+function openUpdateDialog(update) {
+  pendingUpdate = update;
+  $("update-title").textContent = update.status === "mockAvailable"
+    ? "Online update test"
+    : `Simple Wave ${update.version} is ready`;
+  updateMessage.textContent = update.status === "mockAvailable"
+    ? "This simulates an online check finding an update. No server is contacted."
+    : `Version ${update.version} is available. Update Simple Wave now?`;
+  updateNote.textContent = update.status === "mockAvailable"
+    ? "Test only: Yes exercises consent; no update is downloaded or installed."
+    : update.notes || "Your current settings and stream preferences will be kept.";
+  $("update-confirm").textContent = update.status === "mockAvailable"
+    ? "Yes, simulate update"
+    : "Yes, update";
+  updateDialog.showModal();
+}
+
+$("check-updates").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  button.textContent = "Checking…";
+  try {
+    const result = await invokeWithTimeout("check_for_updates", {}, 30000);
+    if (result.status === "available" || result.status === "mockAvailable") {
+      openUpdateDialog(result);
+    } else if (result.status === "notConfigured") {
+      showToast("Updates are not configured for this build");
+    } else {
+      showToast("Simple Wave is up to date");
+    }
+  } catch (error) {
+    showToast(`Could not check for updates: ${String(error)}`);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Check for updates";
+  }
+});
+
+$("update-cancel").addEventListener("click", () => {
+  pendingUpdate = null;
+  updateDialog.close();
+});
+
+$("update-confirm").addEventListener("click", async () => {
+  if (!pendingUpdate) return;
+  const update = pendingUpdate;
+  updateDialog.close();
+  pendingUpdate = null;
+  try {
+    const result = await invokeWithTimeout(
+      "install_update",
+      { version: update.version ?? "" },
+      30000
+    );
+    showToast(result.status === "mock"
+      ? "Simulation accepted. No update was installed."
+      : "Update installed. Restart Simple Wave to finish.");
+  } catch (error) {
+    showToast(`Update could not be installed: ${String(error)}`);
+  }
+});
+
 async function copyValue(value, label) {
   if (!value) return;
   try {
@@ -116,11 +243,7 @@ startButton.addEventListener("click", async () => {
   try {
     if (running) {
       await invoke("stop_stream");
-      running = false;
-      deviceSelect.disabled = false;
-      document.querySelectorAll(".quality-option").forEach((option) => {
-        option.disabled = false;
-      });
+      setRunningControls(false);
       sessionKey.textContent = "Start a stream to create a key";
       sessionKey.dataset.copy = "";
       copyKey.disabled = true;
@@ -128,19 +251,13 @@ startButton.addEventListener("click", async () => {
       copyPairLink.dataset.copy = "";
       $("pairing-qr-wrap").hidden = true;
       $("pairing-qr").getContext("2d").clearRect(0, 0, 144, 144);
-      startButton.classList.remove("streaming");
-      startButton.innerHTML = '<span class="button-icon">▶</span> Start streaming';
       setStatus("", "Ready when you are", "Audio capture stays off until someone connects.");
     } else {
       const result = await invoke("start_stream", {
         bitrate: selectedBitrate,
         deviceId: deviceSelect.value,
       });
-      running = true;
-      deviceSelect.disabled = true;
-      document.querySelectorAll(".quality-option").forEach((option) => {
-        option.disabled = true;
-      });
+      setRunningControls(true);
       sessionKey.textContent = result.sessionKey;
       sessionKey.dataset.copy = result.sessionKey;
       copyKey.disabled = false;
@@ -157,8 +274,6 @@ startButton.addEventListener("click", async () => {
       } catch (error) {
         showToast(`Could not create pairing code: ${String(error)}`);
       }
-      startButton.classList.add("streaming");
-      startButton.innerHTML = '<span class="button-icon">■</span> Stop streaming';
       setStatus("waiting", "Waiting for your phone", "Stream is ready. Audio starts when a receiver joins.");
       showToast("Your private stream is ready");
     }
@@ -179,23 +294,7 @@ async function initializeDesktop() {
     copyAddress.disabled = false;
     networkState.innerHTML = '<span class="tiny-dot"></span> Ready on your Wi-Fi network';
     networkState.classList.add("online");
-    const devices = await invokeWithTimeout("get_audio_devices");
-    const selectedDevice = deviceSelect.value;
-    deviceSelect.replaceChildren(...devices.map((device) => {
-      const option = document.createElement("option");
-      option.value = device.id;
-      option.textContent = `${device.name}${device.isDefault ? " · Default" : ""}`;
-      return option;
-    }));
-    if (devices.some((device) => device.id === selectedDevice)) {
-      deviceSelect.value = selectedDevice;
-    } else if (devices.length > 0) {
-      deviceSelect.value = devices.find((device) => device.isDefault)?.id ?? devices[0].id;
-    }
-    $("device-hint").textContent = devices.length
-      ? `Captures audio from ${deviceSelect.selectedOptions[0].textContent}.`
-      : "No active playback output found. Connect or enable a Windows audio device.";
-    startButton.disabled = devices.length === 0;
+    await loadAudioDevices();
 
     await listen("stream-status", ({ payload }) => {
       if (payload.state === "connected") {
@@ -208,6 +307,17 @@ async function initializeDesktop() {
         setStatus("error", "Audio capture stopped", payload.message || "Check the selected playback device.");
         showToast(payload.message || "Audio capture stopped");
       } else if (payload.state === "stopped") {
+        setRunningControls(false);
+        sessionKey.textContent = "Start a stream to create a key";
+        sessionKey.dataset.copy = "";
+        copyKey.disabled = true;
+        copyPairLink.disabled = true;
+        copyPairLink.dataset.copy = "";
+        $("pairing-qr-wrap").hidden = true;
+        $("pairing-qr").getContext("2d").clearRect(0, 0, 144, 144);
+        $("device-hint").textContent = deviceSelect.selectedOptions[0]
+          ? `Captures audio from ${deviceSelect.selectedOptions[0].textContent}.`
+          : "Choose the output where your PC audio is playing.";
         setStatus("", "Ready when you are", "Audio capture stays off until someone connects.");
       }
     });
@@ -218,8 +328,34 @@ async function initializeDesktop() {
   } catch (error) {
     address.textContent = "Network address unavailable";
     networkState.textContent = String(error);
-    setStatus("error", "Desktop app not connected", "Launch Stream App from its desktop window to stream.");
+    setStatus("error", "Desktop app not connected", "Open Simple Wave from its desktop window to stream.");
   }
+}
+
+async function loadAudioDevices() {
+  const selectedDevice = deviceSelect.value;
+  audioDevices = await invokeWithTimeout("get_audio_devices");
+  deviceSelect.replaceChildren(...audioDevices.map((device) => {
+    const option = document.createElement("option");
+    option.value = device.id;
+    option.textContent = `${device.name}${device.isDefault ? " · Default" : ""}`;
+    return option;
+  }));
+  if (audioDevices.some((device) => device.id === selectedDevice)) {
+    deviceSelect.value = selectedDevice;
+  } else if (audioDevices.length > 0) {
+    deviceSelect.value = audioDevices.find((device) => device.isDefault)?.id ?? audioDevices[0].id;
+  } else {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = "No active playback outputs";
+    deviceSelect.append(option);
+  }
+  $("device-hint").textContent = audioDevices.length
+    ? `Captures audio from ${deviceSelect.selectedOptions[0].textContent}.`
+    : "Connect or enable a Windows audio device, then refresh this list.";
+  startButton.disabled = audioDevices.length === 0;
+  updateDeviceControls();
 }
 
 initializeDesktop();

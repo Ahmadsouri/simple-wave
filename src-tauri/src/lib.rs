@@ -7,7 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::TrayIconBuilder,
+    AppHandle, Emitter, Manager, State, WindowEvent,
+};
 use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
 mod crypto;
@@ -71,6 +75,20 @@ struct StreamStats {
     source: String,
     peak_dbfs: f32,
     rms_dbfs: f32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateCheck {
+    status: &'static str,
+    version: Option<String>,
+    notes: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateInstall {
+    status: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -251,17 +269,101 @@ fn stop_stream(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+fn check_for_updates() -> UpdateCheck {
+    if cfg!(debug_assertions) {
+        UpdateCheck {
+            status: "mockAvailable",
+            version: Some(format!("{}-offline-test", env!("CARGO_PKG_VERSION"))),
+            notes: Some(
+                "Offline simulation of an online check. No server or update package is used."
+                    .to_string(),
+            ),
+        }
+    } else {
+        UpdateCheck {
+            status: "notConfigured",
+            version: None,
+            notes: Some("A signed HTTPS update feed has not been configured.".to_string()),
+        }
+    }
+}
+
+#[tauri::command]
+fn install_update(version: String) -> Result<UpdateInstall, String> {
+    if cfg!(debug_assertions) && version == format!("{}-offline-test", env!("CARGO_PKG_VERSION")) {
+        return Ok(UpdateInstall { status: "mock" });
+    }
+    Err("No signed update feed is configured for this build.".to_string())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
+        .setup(|app| {
+            let open = MenuItem::with_id(app, "open", "Open Simple Wave", true, None::<&str>)?;
+            let stop = MenuItem::with_id(app, "stop", "Stop stream", true, None::<&str>)?;
+            let separator = PredefinedMenuItem::separator(app)?;
+            let quit = MenuItem::with_id(app, "quit", "Exit Simple Wave", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &stop, &separator, &quit])?;
+            let mut tray = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("Simple Wave")
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "open" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    "stop" => {
+                        if let Err(error) = stop_stream(app.state()) {
+                            eprintln!("Could not stop stream from tray: {error}");
+                        }
+                    }
+                    "quit" => {
+                        if let Err(error) = stop_stream(app.state()) {
+                            eprintln!("Could not stop stream before exit: {error}");
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(app)?;
+            if let Some(window) = app.get_webview_window("main") {
+                let app_handle = app.handle().clone();
+                let event_window = window.clone();
+                window.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        let streaming = app_handle
+                            .state::<AppState>()
+                            .session
+                            .lock()
+                            .map(|session| session.is_some())
+                            .unwrap_or(false);
+                        if streaming {
+                            api.prevent_close();
+                            let _ = event_window.hide();
+                        }
+                    }
+                });
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_startup_info,
             get_audio_devices,
             start_stream,
-            stop_stream
+            stop_stream,
+            check_for_updates,
+            install_update
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Stream App");
+        .expect("error while running Simple Wave");
 }
 
 fn local_network_address() -> Result<IpAddr, String> {
@@ -658,7 +760,7 @@ fn computer_name() -> String {
     std::env::var("COMPUTERNAME")
         .ok()
         .filter(|name| !name.trim().is_empty())
-        .unwrap_or_else(|| "Stream App PC".to_string())
+        .unwrap_or_else(|| "Simple Wave PC".to_string())
 }
 
 fn stop_capture(
@@ -908,6 +1010,16 @@ mod tests {
         assert!(is_supported_bitrate(96_000));
         assert!(is_supported_bitrate(160_000));
         assert!(!is_supported_bitrate(32_000));
+    }
+
+    #[test]
+    fn debug_update_preview_is_explicitly_non_installing() {
+        if cfg!(debug_assertions) {
+            let update = check_for_updates();
+            assert_eq!(update.status, "mockAvailable");
+            let result = install_update(update.version.unwrap()).unwrap();
+            assert_eq!(result.status, "mock");
+        }
     }
 
     #[test]

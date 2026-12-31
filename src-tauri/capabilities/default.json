@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default permissions for Stream App PC.",
+  "description": "Default permissions for Simple Wave PC.",
   "windows": ["main"],
   "permissions": [
     "core:default",

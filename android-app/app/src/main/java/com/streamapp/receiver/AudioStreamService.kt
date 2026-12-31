@@ -150,7 +150,7 @@ class AudioStreamService : Service() {
                 val now = System.currentTimeMillis()
                 if (decoder == null && now - handshakeStarted > HANDSHAKE_TIMEOUT_MS) {
                     throw IllegalStateException(
-                        "No valid response from $host:$CONTROL_PORT. Update Stream App on that PC and keep streaming active. In Windows Firewall, allow Stream App for UDP $CONTROL_PORT on this Wi-Fi/local network only; do not disable the firewall. If that PC has multiple networks or a VPN, select it from Nearby PCs instead of using an old QR link."
+                        "No valid response from $host:$CONTROL_PORT. Update Simple Wave on that PC and keep streaming active. In Windows Firewall, allow Simple Wave for UDP $CONTROL_PORT on this Wi-Fi/local network only; do not disable the firewall. If that PC has multiple networks or a VPN, select it from Nearby PCs instead of using an old QR link."
                     )
                 }
                 if (decoder != null && now - lastControlResponse > SERVER_TIMEOUT_MS) {
@@ -533,7 +533,7 @@ class AudioStreamService : Service() {
 
     private fun buildNotification(): Notification =
         Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Stream App")
+            .setContentTitle("Simple Wave")
             .setContentText(
                 if (currentStatus == STATE_CONNECTED) "Playing live audio from your PC"
                 else "Connecting to your PC audio"
@@ -569,12 +569,12 @@ class AudioStreamService : Service() {
 
     private fun acquireWakeLock() {
         val manager = getSystemService(POWER_SERVICE) as PowerManager
-        wakeLock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "StreamApp:audio")
+        wakeLock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SimpleWave:audio")
             .also { it.acquire() }
         val wifiManager = getSystemService(WIFI_SERVICE) as WifiManager
         wifiLock = wifiManager.createWifiLock(
             WifiManager.WIFI_MODE_FULL_LOW_LATENCY,
-            "StreamApp:audio-wifi"
+            "SimpleWave:audio-wifi"
         ).also {
             it.setReferenceCounted(false)
             it.acquire()

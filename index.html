@@ -4,73 +4,81 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#0b1018" />
-    <title>Stream App</title>
+    <title>Simple Wave</title>
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
     <div class="app-shell">
       <header class="topbar" data-tauri-drag-region>
-        <a class="brand" href="#" aria-label="Stream App home" data-tauri-drag-region>
-          <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
-          <span class="brand-name" data-tauri-drag-region>Stream App</span>
+        <a class="brand" href="#" aria-label="Simple Wave home" data-tauri-drag-region>
+          <img class="brand-mark" src="/simple-wave.svg" alt="" />
+          <span class="brand-name" data-tauri-drag-region>Simple Wave</span>
         </a>
-        <div class="topbar-caption" data-tauri-drag-region>PC AUDIO · LOCAL NETWORK</div>
+        <div class="topbar-caption" data-tauri-drag-region>PC AUDIO · PRIVATE WI-FI</div>
         <div class="topbar-right">
-          <span class="local-pill"><span class="tiny-dot"></span> Local network only</span>
+          <span class="local-pill"><span class="tiny-dot"></span> Private local link</span>
           <button class="window-button" id="minimize-window" aria-label="Minimize">−</button>
           <button class="window-button" id="maximize-window" aria-label="Maximize">□</button>
-          <button class="window-button close-button" id="close-window" aria-label="Close">×</button>
+          <button class="window-button close-button" id="close-window" aria-label="Close or hide to tray" title="Hide to tray while streaming">×</button>
         </div>
       </header>
 
       <main>
         <div class="page-heading">
-          <div><div class="eyebrow"><span class="eyebrow-line"></span> YOUR PERSONAL AUDIO BRIDGE</div>
-            <h1>Sound travels with you<span class="heading-period">.</span></h1>
-            <p>Play PC audio on your phone over Wi-Fi. No accounts, no cloud.</p>
+          <div><div class="eyebrow"><span class="eyebrow-line"></span> SIMPLE, PRIVATE PC AUDIO</div>
+            <h1>Your sound, wherever you are<span class="heading-period">.</span></h1>
+            <p>Send PC audio to your phone over Wi-Fi. No account or cloud.</p>
           </div>
           <div class="sound-orbit" aria-hidden="true"><div class="orbit orbit-one"></div><div class="orbit orbit-two"></div><div class="orbit-core">♪</div></div>
         </div>
         <nav class="tabs" aria-label="App pages">
-          <button class="tab-button active" id="tab-stream" role="tab" aria-selected="true" aria-controls="stream-view">Stream</button>
-          <button class="tab-button" id="tab-connect" role="tab" aria-selected="false" aria-controls="connect-view">Connect a phone</button>
+          <button class="tab-button active" id="tab-stream" role="tab" aria-selected="true" aria-controls="stream-view">Audio</button>
+          <button class="tab-button" id="tab-connect" role="tab" aria-selected="false" aria-controls="connect-view">Connect phone</button>
         </nav>
         <section class="page-view active" id="stream-view" role="tabpanel" aria-labelledby="tab-stream">
           <article class="card setup-card">
             <div class="card-heading">
               <div>
-                <div class="step-label"><span>01</span> CONFIGURE</div>
-                <h2>Set up your stream</h2>
-                <p>Choose the playback device and sound quality.</p>
+                <div class="step-label"><span>01</span> AUDIO</div>
+                <h2>Choose what to send</h2>
+                <p>Select the PC output your sound is playing through.</p>
               </div>
               <div class="headphone-icon" aria-hidden="true">◖</div>
             </div>
 
-            <label class="field-label" for="device-select">AUDIO SOURCE</label>
-            <div class="select-wrap">
-              <select id="device-select" aria-label="Audio source">
+            <div class="field-label-row">
+              <label class="field-label" for="device-select">PC AUDIO OUTPUT</label>
+              <span class="device-position" id="device-position">Finding outputs…</span>
+            </div>
+            <div class="device-controls">
+              <button class="source-step" id="previous-device" aria-label="Previous audio output" title="Previous output" disabled>‹</button>
+              <div class="select-wrap">
+                <select id="device-select" aria-label="PC audio output">
                 <option value="">Loading active playback outputs…</option>
-              </select>
-              <span class="select-arrow" aria-hidden="true">⌄</span>
+                </select>
+                <span class="select-arrow" aria-hidden="true">⌄</span>
+              </div>
+              <button class="source-step" id="next-device" aria-label="Next audio output" title="Next output" disabled>›</button>
+              <button class="source-refresh" id="refresh-devices" aria-label="Refresh audio outputs" title="Refresh outputs" disabled>↻</button>
             </div>
             <div class="field-hint"><span class="hint-pulse"></span><span id="device-hint">Choose the output where your PC audio is playing.</span></div>
 
             <label class="field-label quality-label" id="quality-label">STREAM QUALITY</label>
             <div class="quality-options" id="quality-options" role="radiogroup" aria-labelledby="quality-label">
               <button class="quality-option" data-bitrate="48000" role="radio" aria-checked="false">
-                <span class="quality-indicator"></span><span class="quality-copy"><strong>Wi-Fi saver</strong><small>48 kbps · Busy networks</small></span>
+                <span class="quality-indicator"></span><span class="quality-copy"><strong>Data saver</strong><small>48 kbps · Weaker Wi-Fi</small></span>
               </button>
               <button class="quality-option selected" data-bitrate="96000" role="radio" aria-checked="true">
                 <span class="quality-indicator"></span><span class="quality-copy"><strong>Balanced</strong><small>96 kbps · Recommended</small></span>
               </button>
               <button class="quality-option" data-bitrate="160000" role="radio" aria-checked="false">
-                <span class="quality-indicator"></span><span class="quality-copy"><strong>High fidelity</strong><small>160 kbps · Strong Wi-Fi</small></span>
+                <span class="quality-indicator"></span><span class="quality-copy"><strong>High quality</strong><small>160 kbps · Strong Wi-Fi</small></span>
               </button>
             </div>
 
             <div class="setup-footer">
               <div class="ready-copy"><span class="status-dot" id="status-dot"></span><span><strong id="status-title">Ready when you are</strong><small id="status-subtitle">Audio capture stays off until someone connects.</small></span></div>
-              <button class="start-button" id="start-button" disabled><span class="button-icon">▶</span> Start streaming</button>
+              <button class="start-button" id="start-button" disabled><span class="button-icon">▶</span> Start stream</button>
             </div>
           </article>
         </section>
@@ -78,9 +86,9 @@
           <article class="card connect-card">
             <div class="card-heading connect-heading">
               <div>
-                <div class="step-label"><span>02</span> CONNECT</div>
-                <h2>Bring your phone</h2>
-                <p>Use the Stream App receiver on the same Wi-Fi.</p>
+                <div class="step-label"><span>02</span> PHONE</div>
+                <h2>Connect Simple Wave</h2>
+                <p>Open the receiver on your phone and choose this PC on the same Wi-Fi.</p>
               </div>
               <div class="wifi-icon" aria-hidden="true"><span>⌁</span></div>
             </div>
@@ -97,10 +105,10 @@
             </div>
             <div class="pair-action">
               <div class="pairing-qr-wrap" id="pairing-qr-wrap" hidden>
-                <canvas id="pairing-qr" aria-label="Scan this pairing code with the Stream App on your phone"></canvas>
-                <div><strong>Scan to connect</strong><p>Open Stream App on your phone and scan this code. It fills in the PC details for you.</p></div>
+                <canvas id="pairing-qr" aria-label="Scan this pairing code with Simple Wave on your phone"></canvas>
+                <div><strong>Scan to connect</strong><p>Open Simple Wave on your phone and scan this code. It fills in the PC details for you.</p></div>
               </div>
-              <div><strong>Pair in one step</strong><p>You can also copy the link and paste it in the Android app.</p></div>
+              <div><strong>Pair another way</strong><p>Copy the link and paste it into Simple Wave on Android.</p></div>
               <button class="start-button pair-button" id="copy-pair-link" disabled>Copy pairing link</button>
             </div>
             <div class="connect-footer"><span class="lock-icon">▣</span> Local network only · Audio and controls are encrypted after pairing.</div>
@@ -108,9 +116,23 @@
         </section>
       </main>
 
-      <footer class="app-footer"><span>STREAM APP FOR WINDOWS</span><span class="footer-separator">·</span><span>PRIVATE BY DESIGN</span></footer>
+      <footer class="app-footer">
+        <span>SIMPLE WAVE FOR WINDOWS</span><span class="footer-separator">·</span><span>PRIVATE BY DESIGN</span>
+        <button class="footer-update" id="check-updates">Check for updates</button>
+      </footer>
     </div>
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <dialog class="update-dialog" id="update-dialog" aria-labelledby="update-title">
+      <div class="update-dialog-icon" aria-hidden="true">↻</div>
+      <p class="step-label">SIMPLE WAVE UPDATE</p>
+      <h2 id="update-title">Update available</h2>
+      <p id="update-message">A new version is ready.</p>
+      <p class="update-note" id="update-note"></p>
+      <div class="update-actions">
+        <button class="copy-button" id="update-cancel">Not now</button>
+        <button class="start-button" id="update-confirm">Yes, update</button>
+      </div>
+    </dialog>
     <script type="module" src="/src/main.js"></script>
   </body>
 </html>

@@ -2,6 +2,7 @@ package com.streamapp.receiver
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
@@ -11,6 +12,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -22,11 +24,13 @@ import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import org.json.JSONObject
 import java.net.DatagramPacket
@@ -34,7 +38,12 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
+import java.net.URL
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.io.File
+import java.io.FileOutputStream
+import javax.net.ssl.HttpsURLConnection
 import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : Activity(), AudioStreamService.Listener {
@@ -45,12 +54,19 @@ class MainActivity : Activity(), AudioStreamService.Listener {
     private lateinit var connectButton: Button
     private lateinit var nearbyPcs: LinearLayout
     private lateinit var discoveryHint: TextView
+    private lateinit var manualPairingPanel: LinearLayout
+    private lateinit var manualPairingToggle: Button
+    private lateinit var volumeCard: LinearLayout
+    private lateinit var updateButton: Button
     private var service: AudioStreamService? = null
     private var bound = false
     private var pendingPair: Pair<String, String?>? = null
     private val discoveryRunning = AtomicBoolean(false)
     @Volatile private var discoverySocket: DatagramSocket? = null
     private var discoveryThread: Thread? = null
+    private var pendingUpdateApk: File? = null
+    private var installerReturnedFile: File? = null
+    private var awaitingInstallPermission = false
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -102,6 +118,24 @@ class MainActivity : Activity(), AudioStreamService.Listener {
         super.onStop()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (awaitingInstallPermission) {
+            awaitingInstallPermission = false
+            val apk = pendingUpdateApk
+            if (apk != null && packageManager.canRequestPackageInstalls()) {
+                launchInstaller(apk)
+            } else {
+                pendingUpdateApk?.delete()
+                pendingUpdateApk = null
+                Toast.makeText(this, "Allow Simple Wave to install the downloaded update, then try again.", Toast.LENGTH_LONG).show()
+            }
+        } else {
+            installerReturnedFile?.delete()
+            installerReturnedFile = null
+        }
+    }
+
     private fun buildScreen() {
         val scroll = ScrollView(this).apply {
             isFillViewport = true
@@ -109,35 +143,62 @@ class MainActivity : Activity(), AudioStreamService.Listener {
         }
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(24), dp(24), dp(28))
+            setPadding(dp(20), dp(18), dp(20), dp(24))
         }
         scroll.addView(page)
 
-        page.addView(label("STREAM APP", 12, MINT, true).apply {
-            letterSpacing = .15f
-        }, matchWrap())
-        page.addView(label("Your PC audio,\non your phone.", 31, WHITE, true).apply {
-            setLineSpacing(dp(2).toFloat(), 1f)
-        }, marginParams(top = 20))
-        page.addView(label("Connect on the same Wi-Fi and listen live.", 15, MUTED), marginParams(top = 9))
+        val brand = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        brand.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_simple_wave_foreground)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = rounded(0xff11221f.toInt(), 0xff2f5d50.toInt(), 14)
+        }, LinearLayout.LayoutParams(dp(48), dp(48)))
+        val brandText = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        brandText.addView(label("Simple Wave", 19, WHITE, true))
+        brandText.addView(label("PRIVATE PC AUDIO", 10, MINT, true).apply {
+            letterSpacing = .12f
+        }, marginParams(top = 2))
+        brand.addView(brandText, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = dp(12) })
+        page.addView(brand, matchWrap())
+        page.addView(label("Your PC sound,\nin one tap.", 30, WHITE, true).apply {
+            setLineSpacing(dp(1).toFloat(), 1f)
+        }, marginParams(top = 18))
+        page.addView(label("Stay on the same Wi-Fi. No account needed.", 14, MUTED), marginParams(top = 7))
 
         val statusCard = card()
         status = label("Not connected", 16, WHITE, true)
-        statusCard.addView(label("STREAM STATUS", 11, MINT, true))
+        statusCard.addView(label("LISTENING STATUS", 11, MINT, true))
         statusCard.addView(status, marginParams(top = 9))
-        statusCard.addView(label("Audio stays on this local network.", 13, MUTED), marginParams(top = 5))
-        page.addView(statusCard, marginParams(top = 26))
+        statusCard.addView(label("Audio stays on your local network.", 13, MUTED), marginParams(top = 5))
+        page.addView(statusCard, marginParams(top = 20))
 
         val pairCard = card()
-        pairCard.addView(label("PAIR WITH YOUR PC", 12, MINT, true))
+        pairCard.addView(label("CONNECT TO A PC", 12, MINT, true))
         pairCard.addView(
-            label("Start streaming on the PC, then tap its name below. No address or key to enter.", 14, MUTED),
+            label("Start a stream on the PC, then tap it below.", 14, MUTED),
             marginParams(top = 8)
         )
-        discoveryHint = label("Looking for Stream App PCs on this Wi-Fi…", 13, MUTED)
+        discoveryHint = label("Looking for Simple Wave on this Wi-Fi…", 13, MUTED)
         pairCard.addView(discoveryHint, marginParams(top = 12))
         nearbyPcs = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         pairCard.addView(nearbyPcs, marginParams(top = 4))
+        manualPairingToggle = secondaryButton("Use a pairing code instead")
+        manualPairingToggle.setOnClickListener {
+            val show = manualPairingPanel.visibility != android.view.View.VISIBLE
+            manualPairingPanel.visibility = if (show) android.view.View.VISIBLE else android.view.View.GONE
+            manualPairingToggle.text = if (show) "Hide pairing code" else "Use a pairing code instead"
+        }
+        pairCard.addView(manualPairingToggle, marginParams(top = 10))
+        manualPairingPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = android.view.View.GONE
+        }
         pairingInput = EditText(this).apply {
             hint = "airwave://pair?host=…&token=…"
             setHintTextColor(0xff8290a2.toInt())
@@ -147,20 +208,36 @@ class MainActivity : Activity(), AudioStreamService.Listener {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
             setPadding(dp(12), 0, dp(12), 0)
             background = rounded(0xff151f2b.toInt(), 0xff334256.toInt(), 9)
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    connectButton.isEnabled = !s.isNullOrBlank()
+                }
+                override fun afterTextChanged(s: android.text.Editable?) = Unit
+            })
         }
-        pairCard.addView(pairingInput, marginParams(top = 15, height = 52))
-        val scanButton = secondaryButton("Scan PC pairing code")
+        manualPairingPanel.addView(pairingInput, marginParams(top = 10, height = 52))
+        val manualActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val scanButton = secondaryButton("Scan code")
         scanButton.setOnClickListener { scanPairingCode() }
-        pairCard.addView(scanButton, marginParams(top = 10))
-        val pasteButton = secondaryButton("Paste pairing link")
+        val pasteButton = secondaryButton("Paste link")
         pasteButton.setOnClickListener { pastePairingLink() }
-        pairCard.addView(pasteButton, marginParams(top = 10))
-        connectButton = primaryButton("Connect and listen")
+        manualActions.addView(scanButton, LinearLayout.LayoutParams(0, dp(46), 1f))
+        manualActions.addView(pasteButton, LinearLayout.LayoutParams(0, dp(46), 1f).apply {
+            leftMargin = dp(8)
+        })
+        manualPairingPanel.addView(manualActions, marginParams(top = 8))
+        connectButton = primaryButton("Connect")
+        connectButton.isEnabled = false
         connectButton.setOnClickListener { connect() }
-        pairCard.addView(connectButton, marginParams(top = 10))
+        manualPairingPanel.addView(connectButton, marginParams(top = 8))
+        pairCard.addView(manualPairingPanel, matchWrap())
         page.addView(pairCard, marginParams(top = 16))
 
-        val volumeCard = card()
+        volumeCard = card().apply { visibility = android.view.View.GONE }
         val volumeHeader = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             orientation = LinearLayout.HORIZONTAL
@@ -186,8 +263,10 @@ class MainActivity : Activity(), AudioStreamService.Listener {
         volumeCard.addView(volumeSlider, marginParams(top = 4))
         page.addView(volumeCard, marginParams(top = 16))
 
-        page.addView(label("Keep this app running in the background with the ongoing playback notification. Disconnect any time from the app or notification.", 12, MUTED), marginParams(top = 18))
-        page.addView(label("LOW-LATENCY OPUS · 48 kHz · LOCAL WI-FI", 10, 0xff8190a2.toInt(), true), marginParams(top = 22))
+        page.addView(label("Audio keeps playing with the screen off. Disconnect from the playback notification.", 12, MUTED), marginParams(top = 16))
+        updateButton = secondaryButton("Check for updates")
+        updateButton.setOnClickListener { checkForUpdates() }
+        page.addView(updateButton, marginParams(top = 18))
 
         setContentView(scroll)
     }
@@ -269,6 +348,185 @@ class MainActivity : Activity(), AudioStreamService.Listener {
         connectButton.isEnabled = false
     }
 
+    private fun checkForUpdates() {
+        val manifestUrl = BuildConfig.UPDATE_MANIFEST_URL.trim()
+        if (manifestUrl.isEmpty()) {
+            if (BuildConfig.DEBUG) {
+                AlertDialog.Builder(this)
+                    .setTitle("Online update test")
+                    .setMessage("This offline test simulates an online check finding an update. No server is contacted and no app is downloaded.")
+                    .setNegativeButton("Not now", null)
+                    .setPositiveButton("Yes, simulate update") { _, _ ->
+                        Toast.makeText(this, "Simulation accepted. No update was installed.", Toast.LENGTH_LONG).show()
+                    }
+                    .show()
+            } else {
+                AlertDialog.Builder(this)
+                    .setTitle("Updates unavailable")
+                    .setMessage("Updates are not configured for this build yet.")
+                    .setPositiveButton("OK", null)
+                    .show()
+            }
+            return
+        }
+        if (!manifestUrl.startsWith("https://", ignoreCase = true)) {
+            Toast.makeText(this, "Update checks require a configured HTTPS feed.", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        updateButton.isEnabled = false
+        updateButton.text = "Checking…"
+        Thread({
+            try {
+                val connection = URL(manifestUrl).openConnection() as? HttpsURLConnection
+                    ?: error("The update manifest must use HTTPS.")
+                connection.connectTimeout = 10_000
+                connection.readTimeout = 15_000
+                connection.instanceFollowRedirects = false
+                val manifestText = try {
+                    if (connection.responseCode != HttpsURLConnection.HTTP_OK) {
+                        error("Update service returned HTTP ${connection.responseCode}.")
+                    }
+                    connection.inputStream.bufferedReader(StandardCharsets.UTF_8).use { reader ->
+                        reader.readText()
+                    }
+                } finally {
+                    connection.disconnect()
+                }
+                val installedVersion = packageManager.getPackageInfo(packageName, 0).longVersionCode
+                val update = SimpleWaveUpdateManifest.parse(manifestText, packageName, installedVersion)
+                runOnUiThread {
+                    AlertDialog.Builder(this)
+                        .setTitle("Simple Wave ${update.versionName} is ready")
+                        .setMessage("Download and open Android's installer? Android will ask you to confirm the installation.")
+                        .setNegativeButton("No, later", null)
+                        .setPositiveButton("Yes, download") { _, _ -> downloadUpdate(update) }
+                        .show()
+                }
+            } catch (error: Exception) {
+                val message = if (error.message == "No update is available.") {
+                    "Simple Wave is up to date."
+                } else {
+                    "Update check failed: ${error.message ?: error.javaClass.simpleName}"
+                }
+                runOnUiThread {
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                runOnUiThread {
+                    updateButton.isEnabled = true
+                    updateButton.text = "Check for updates"
+                }
+            }
+        }, "simple-wave-update-check").apply { isDaemon = true }.start()
+    }
+
+    private fun downloadUpdate(update: SimpleWaveUpdate) {
+        updateButton.isEnabled = false
+        updateButton.text = "Downloading…"
+        Thread({
+            var apk: File? = null
+            try {
+                val connection = URL(update.downloadUrl).openConnection() as? HttpsURLConnection
+                    ?: error("The update download must use HTTPS.")
+                connection.connectTimeout = 10_000
+                connection.readTimeout = 30_000
+                connection.instanceFollowRedirects = false
+                val folder = File(cacheDir, "updates").apply { mkdirs() }
+                val outputFile = File(folder, "simple-wave-${update.versionCode}.apk")
+                apk = outputFile
+                val digest = MessageDigest.getInstance("SHA-256")
+                var totalBytes = 0L
+                try {
+                    val https = connection
+                    if (https.responseCode != HttpsURLConnection.HTTP_OK) {
+                        error("Update download returned HTTP ${https.responseCode}.")
+                    }
+                    if (https.contentLengthLong > MAX_UPDATE_BYTES) {
+                        error("The update package is larger than the 100 MiB limit.")
+                    }
+                    https.inputStream.use { input ->
+                        FileOutputStream(outputFile).use { output ->
+                            val buffer = ByteArray(16 * 1024)
+                            while (true) {
+                                val count = input.read(buffer)
+                                if (count < 0) break
+                                totalBytes += count
+                                if (totalBytes > MAX_UPDATE_BYTES) {
+                                    error("The update package is larger than the 100 MiB limit.")
+                                }
+                                digest.update(buffer, 0, count)
+                                output.write(buffer, 0, count)
+                            }
+                        }
+                    }
+                } finally {
+                    connection.disconnect()
+                }
+                val actualHash = digest.digest().joinToString("") {
+                    "%02x".format(it.toInt() and 0xff)
+                }
+                if (!actualHash.equals(update.sha256, ignoreCase = true)) {
+                    error("The downloaded update did not match its SHA-256 checksum.")
+                }
+                runOnUiThread {
+                    pendingUpdateApk = outputFile
+                    requestInstallPermissionOrLaunch(outputFile)
+                }
+            } catch (error: Exception) {
+                apk?.delete()
+                runOnUiThread {
+                    Toast.makeText(this, "Update download failed: ${error.message ?: error.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                runOnUiThread {
+                    updateButton.isEnabled = true
+                    updateButton.text = "Check for updates"
+                }
+            }
+        }, "simple-wave-update-download").apply { isDaemon = true }.start()
+    }
+
+    private fun requestInstallPermissionOrLaunch(apk: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            AlertDialog.Builder(this)
+                .setTitle("Allow app updates")
+                .setMessage("Android requires your approval before Simple Wave can open its package installer.")
+                .setNegativeButton("Cancel") { _, _ ->
+                    pendingUpdateApk?.delete()
+                    pendingUpdateApk = null
+                }
+                .setPositiveButton("Open settings") { _, _ ->
+                    awaitingInstallPermission = true
+                    startActivity(
+                        Intent(
+                            android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                }
+                .show()
+        } else {
+            launchInstaller(apk)
+        }
+    }
+
+    private fun launchInstaller(apk: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.updates", apk)
+            val installIntent = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivity(installIntent)
+            installerReturnedFile = apk
+            pendingUpdateApk = null
+        } catch (error: Exception) {
+            apk.delete()
+            pendingUpdateApk = null
+            Toast.makeText(this, "Could not open Android's installer: ${error.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun parsePairingLink(value: String): Pair<String, String>? {
         val pairing = AirwaveProtocol.parsePairingLink(value) ?: return null
         return pairing.host to pairing.token
@@ -319,7 +577,7 @@ class MainActivity : Activity(), AudioStreamService.Listener {
                             if (json.optString("type") != "server" ||
                                 json.optString("protocol") != PROTOCOL
                             ) continue
-                            val name = json.optString("name").ifBlank { "Stream App PC" }
+                            val name = json.optString("name").ifBlank { "Simple Wave PC" }
                             val compatible = AirwaveProtocol.supportsPairingVersion(
                                 json.optInt("pairingVersion", -1)
                             )
@@ -358,7 +616,7 @@ class MainActivity : Activity(), AudioStreamService.Listener {
         discoveryHint.text = if (compatible) {
             "Tap a PC to request a private stream."
         } else {
-            "Update Stream App on $name before connecting."
+            "Update Simple Wave on $name before connecting."
         }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -401,6 +659,7 @@ class MainActivity : Activity(), AudioStreamService.Listener {
                 else -> "Not connected"
             }
             val connected = state == AudioStreamService.STATE_CONNECTED
+            volumeCard.visibility = if (connected) android.view.View.VISIBLE else android.view.View.GONE
             if (connected) {
                 stopDiscovery()
                 discoveryHint.text = "Connected to this PC. Audio is playing."
@@ -416,8 +675,9 @@ class MainActivity : Activity(), AudioStreamService.Listener {
             } else if (state == AudioStreamService.STATE_DISCONNECTED) {
                 startDiscovery()
             }
-            connectButton.text = if (connected) "Disconnect" else if (state == AudioStreamService.STATE_CONNECTING) "Connecting…" else "Connect and listen"
-            connectButton.isEnabled = state != AudioStreamService.STATE_CONNECTING
+            connectButton.text = if (connected) "Disconnect" else if (state == AudioStreamService.STATE_CONNECTING) "Connecting…" else "Connect"
+            connectButton.isEnabled = state != AudioStreamService.STATE_CONNECTING &&
+                (connected || !pairingInput.text.isNullOrBlank())
             connectButton.setOnClickListener {
                 if (connected) {
                     startService(Intent(this, AudioStreamService::class.java).setAction(AudioStreamService.ACTION_DISCONNECT))
@@ -484,7 +744,8 @@ class MainActivity : Activity(), AudioStreamService.Listener {
         }
 
     companion object {
-        private const val TAG = "StreamApp"
+        private const val TAG = "SimpleWave"
+        private const val MAX_UPDATE_BYTES = 100L * 1024 * 1024
         private const val PROTOCOL = "airwave/2"
         private const val CONTROL_PORT = 45820
         private const val DISCOVERY_TIMEOUT_MS = 300
