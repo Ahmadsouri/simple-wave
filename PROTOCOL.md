@@ -18,6 +18,7 @@ nonce, then sends its uncompressed public point as lowercase hexadecimal. The
 PC replies with its own ephemeral point and a random 128-bit session ID. Both
 derive the same 256-bit key using HKDF-SHA256 over the ECDH secret, with the
 session ID as salt and `airwave/2 audio and control` as context.
+Control-message JSON field names use lower camel case on the wire.
 
 ```json
 {"type":"pair","protocol":"airwave/2","clientPublicKey":"<130 hex chars>","clientNonce":"<32 hex chars>","tokenProof":"<optional HMAC-SHA256>"}

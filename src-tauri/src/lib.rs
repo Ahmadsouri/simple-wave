@@ -73,6 +73,7 @@ struct StreamStats {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ControlMessage {
     #[serde(rename = "type")]
     kind: String,
@@ -374,6 +375,7 @@ fn serve_connections(
                         message.client_public_key.as_deref(),
                         message.client_nonce.as_deref(),
                     ) else {
+                        let _ = send_control_error(&socket, peer, "invalid_pairing");
                         continue;
                     };
                     if client_public_key.len() != 130 || client_nonce.len() != 32 {
@@ -915,6 +917,22 @@ mod tests {
             Some("hello".to_string())
         );
         assert!(parse_control(wrong_protocol).is_none());
+    }
+
+    #[test]
+    fn control_messages_deserialize_camel_case_pairing_fields() {
+        let pair = br#"{"type":"pair","protocol":"airwave/2","clientPublicKey":"client-key","clientNonce":"client-nonce","tokenProof":"proof"}"#;
+        let message = parse_control(pair).unwrap();
+
+        assert_eq!(message.client_public_key.as_deref(), Some("client-key"));
+        assert_eq!(message.client_nonce.as_deref(), Some("client-nonce"));
+        assert_eq!(message.token_proof.as_deref(), Some("proof"));
+
+        let secure = br#"{"type":"secure","protocol":"airwave/2","controlNonce":"nonce","ciphertext":"ciphertext"}"#;
+        let message = parse_control(secure).unwrap();
+
+        assert_eq!(message.control_nonce.as_deref(), Some("nonce"));
+        assert_eq!(message.ciphertext.as_deref(), Some("ciphertext"));
     }
 
     #[test]

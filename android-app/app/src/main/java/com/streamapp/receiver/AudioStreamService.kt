@@ -148,6 +148,14 @@ class AudioStreamService : Service() {
 
             while (running.get()) {
                 val now = System.currentTimeMillis()
+                if (decoder == null && now - handshakeStarted > HANDSHAKE_TIMEOUT_MS) {
+                    throw IllegalStateException(
+                        "No valid response from $host:$CONTROL_PORT. Keep streaming on the PC and allow Stream App through Windows Firewall on this Wi-Fi."
+                    )
+                }
+                if (decoder != null && now - lastControlResponse > SERVER_TIMEOUT_MS) {
+                    throw IllegalStateException("The PC stopped responding. Tap Connect to retry.")
+                }
                 if (now - lastHandshake >= HELLO_INTERVAL_MS) {
                     val control = if (streamKey == null) {
                         val pair = JSONObject()
@@ -186,14 +194,6 @@ class AudioStreamService : Service() {
                 try {
                     udp.receive(packet)
                 } catch (_: SocketTimeoutException) {
-                    if (decoder == null && System.currentTimeMillis() - handshakeStarted > HANDSHAKE_TIMEOUT_MS) {
-                        throw IllegalStateException("PC did not respond. Check the address, key, and Wi-Fi.")
-                    }
-                    if (decoder != null &&
-                        System.currentTimeMillis() - lastControlResponse > SERVER_TIMEOUT_MS
-                    ) {
-                        throw IllegalStateException("The PC stopped responding. Tap Connect to retry.")
-                    }
                     continue
                 }
                 if (!packet.address.equals(peer) || packet.port != CONTROL_PORT) continue
@@ -222,6 +222,7 @@ class AudioStreamService : Service() {
                             when (welcome.optString("reason")) {
                                 "busy" -> "This PC is already connected to another phone."
                                 "unauthorized" -> "The pairing link is invalid or expired."
+                                "invalid_pairing" -> "The PC rejected the pairing details. Restart the PC stream and scan its current QR code."
                                 else -> "The PC rejected the pairing request."
                             }
                         )
@@ -230,7 +231,11 @@ class AudioStreamService : Service() {
                             val receivedSessionId = welcome.optString("sessionId")
                             if (!serverPublicKey.matches(Regex("[0-9a-fA-F]{130}")) ||
                                 !receivedSessionId.matches(Regex("[0-9a-fA-F]{32}"))
-                            ) continue
+                            ) {
+                                throw IllegalStateException(
+                                    "The PC sent invalid pairing details. Restart its stream and scan the current QR code."
+                                )
+                            }
                             val key = AirwaveCrypto.deriveStreamKey(
                                 clientPairing.keyPair.private,
                                 serverPublicKey,
@@ -246,7 +251,11 @@ class AudioStreamService : Service() {
                                     responseAuth.toByteArray(StandardCharsets.US_ASCII),
                                     welcome.optString("auth").toByteArray(StandardCharsets.US_ASCII)
                                 )
-                            ) continue
+                            ) {
+                                throw IllegalStateException(
+                                    "The PC pairing response could not be verified. Restart its stream and reconnect."
+                                )
+                            }
                             if (token != null) {
                                 val tokenAuth = AirwaveCrypto.tokenPairingResponseAuth(
                                     token,
@@ -259,7 +268,11 @@ class AudioStreamService : Service() {
                                         welcome.optString("tokenAuth")
                                             .toByteArray(StandardCharsets.US_ASCII)
                                     )
-                                ) continue
+                                ) {
+                                    throw IllegalStateException(
+                                        "The pairing code is invalid or expired. Restart the PC stream and scan its current QR code."
+                                    )
+                                }
                             }
                             streamKey = key
                             streamIdHex = receivedSessionId.lowercase()
