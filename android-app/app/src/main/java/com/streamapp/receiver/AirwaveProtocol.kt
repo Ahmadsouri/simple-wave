@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets
 
 internal object AirwaveProtocol {
     const val HEADER_SIZE = 32
+    const val PAIRING_VERSION = 1
     private const val SESSION_ID_SIZE = 16
     private const val MAX_OPUS_BYTES = 1275
     private const val GCM_TAG_SIZE = 16
@@ -20,6 +21,8 @@ internal object AirwaveProtocol {
         val header: ByteArray,
         val payload: ByteArray
     )
+
+    fun supportsPairingVersion(version: Int): Boolean = version == PAIRING_VERSION
 
     fun parsePairingLink(value: String): Pairing? = runCatching {
         val uri = URI(value.trim())

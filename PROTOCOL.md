@@ -8,8 +8,11 @@ until the user starts it on the PC.
 
 ```json
 {"type":"discover","protocol":"airwave/2"}
-{"type":"server","protocol":"airwave/2","name":"<PC name>"}
+{"type":"server","protocol":"airwave/2","name":"<PC name>","pairingVersion":1}
 ```
+
+Receivers use `pairingVersion` to identify senders that predate the current
+pairing field format and show an update warning rather than timing out.
 
 ## Pairing and session keys
 

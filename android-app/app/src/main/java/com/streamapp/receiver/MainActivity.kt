@@ -320,7 +320,12 @@ class MainActivity : Activity(), AudioStreamService.Listener {
                                 json.optString("protocol") != PROTOCOL
                             ) continue
                             val name = json.optString("name").ifBlank { "Stream App PC" }
-                            Handler(Looper.getMainLooper()).post { showDiscoveredPc(host, name) }
+                            val compatible = AirwaveProtocol.supportsPairingVersion(
+                                json.optInt("pairingVersion", -1)
+                            )
+                            Handler(Looper.getMainLooper()).post {
+                                showDiscoveredPc(host, name, compatible)
+                            }
                         }
                     }
                 }
@@ -346,11 +351,15 @@ class MainActivity : Activity(), AudioStreamService.Listener {
         discoveryThread = null
     }
 
-    private fun showDiscoveredPc(host: String, name: String) {
+    private fun showDiscoveredPc(host: String, name: String, compatible: Boolean) {
         val existingHosts = (0 until nearbyPcs.childCount)
             .mapNotNull { nearbyPcs.getChildAt(it).tag as? String }
         if (host in existingHosts) return
-        discoveryHint.text = "Tap a PC to request a private stream."
+        discoveryHint.text = if (compatible) {
+            "Tap a PC to request a private stream."
+        } else {
+            "Update Stream App on $name before connecting."
+        }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -358,14 +367,24 @@ class MainActivity : Activity(), AudioStreamService.Listener {
             tag = host
         }
         row.addView(
-            label("$name\n$host", 13, WHITE, true),
+            label(
+                if (compatible) "$name\n$host" else "$name · Update required\n$host",
+                13,
+                WHITE,
+                true
+            ),
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
-        val connect = secondaryButton("Connect")
-        connect.setOnClickListener {
-            connect.isEnabled = false
-            connect.text = "Connecting…"
-            connectToPc(host, null)
+        val connect = secondaryButton(if (compatible) "Connect" else "Update PC").apply {
+            tag = compatible
+            isEnabled = compatible
+        }
+        if (compatible) {
+            connect.setOnClickListener {
+                connect.isEnabled = false
+                connect.text = "Connecting…"
+                connectToPc(host, null)
+            }
         }
         row.addView(connect)
         nearbyPcs.addView(row)
@@ -386,11 +405,12 @@ class MainActivity : Activity(), AudioStreamService.Listener {
                 stopDiscovery()
                 discoveryHint.text = "Connected to this PC. Audio is playing."
             } else if (state == AudioStreamService.STATE_ERROR) {
-                discoveryHint.text = "Tap a discovered PC to retry."
+                discoveryHint.text = "Check the PC version and Windows Firewall, then retry."
                 for (index in 0 until nearbyPcs.childCount) {
                     val button = (nearbyPcs.getChildAt(index) as? LinearLayout)?.getChildAt(1) as? Button
-                    button?.isEnabled = true
-                    button?.text = "Connect"
+                    val compatible = button?.tag as? Boolean ?: true
+                    button?.isEnabled = compatible
+                    button?.text = if (compatible) "Connect" else "Update PC"
                 }
                 startDiscovery()
             } else if (state == AudioStreamService.STATE_DISCONNECTED) {

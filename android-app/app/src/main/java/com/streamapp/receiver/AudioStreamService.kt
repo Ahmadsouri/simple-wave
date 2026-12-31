@@ -150,7 +150,7 @@ class AudioStreamService : Service() {
                 val now = System.currentTimeMillis()
                 if (decoder == null && now - handshakeStarted > HANDSHAKE_TIMEOUT_MS) {
                     throw IllegalStateException(
-                        "No valid response from $host:$CONTROL_PORT. Keep streaming on the PC and allow Stream App through Windows Firewall on this Wi-Fi."
+                        "No valid response from $host:$CONTROL_PORT. Update Stream App on that PC and keep streaming active. In Windows Firewall, allow Stream App for UDP $CONTROL_PORT on this Wi-Fi/local network only; do not disable the firewall. If that PC has multiple networks or a VPN, select it from Nearby PCs instead of using an old QR link."
                     )
                 }
                 if (decoder != null && now - lastControlResponse > SERVER_TIMEOUT_MS) {

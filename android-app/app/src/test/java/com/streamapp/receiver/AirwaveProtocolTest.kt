@@ -5,10 +5,19 @@ import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AirwaveProtocolTest {
+    @Test
+    fun identifiesPairingCompatibleSenders() {
+        assertTrue(AirwaveProtocol.supportsPairingVersion(AirwaveProtocol.PAIRING_VERSION))
+        assertFalse(AirwaveProtocol.supportsPairingVersion(-1))
+        assertFalse(AirwaveProtocol.supportsPairingVersion(AirwaveProtocol.PAIRING_VERSION + 1))
+    }
+
     @Test
     fun parsesDesktopPairingUri() {
         val token = "0123456789abcdef0123456789abcdef"

@@ -14,6 +14,7 @@ mod crypto;
 
 const PORT: u16 = 45_820;
 const PROTOCOL: &str = "airwave/2";
+const PAIRING_VERSION: u8 = 1;
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
 const FRAME_SAMPLES: usize = 960;
@@ -94,6 +95,7 @@ struct DiscoveryResponse {
     kind: &'static str,
     protocol: &'static str,
     name: String,
+    pairing_version: u8,
 }
 
 #[derive(Serialize)]
@@ -363,6 +365,7 @@ fn serve_connections(
                         kind: "server",
                         protocol: PROTOCOL,
                         name: computer_name(),
+                        pairing_version: PAIRING_VERSION,
                     };
                     if let Ok(response) = serde_json::to_vec(&response) {
                         let _ = socket.send_to(&response, peer);
@@ -933,6 +936,19 @@ mod tests {
 
         assert_eq!(message.control_nonce.as_deref(), Some("nonce"));
         assert_eq!(message.ciphertext.as_deref(), Some("ciphertext"));
+    }
+
+    #[test]
+    fn discovery_response_advertises_pairing_version() {
+        let response = DiscoveryResponse {
+            kind: "server",
+            protocol: PROTOCOL,
+            name: "test-pc".to_string(),
+            pairing_version: PAIRING_VERSION,
+        };
+        let response = serde_json::to_value(response).unwrap();
+
+        assert_eq!(response["pairingVersion"], PAIRING_VERSION);
     }
 
     #[test]
