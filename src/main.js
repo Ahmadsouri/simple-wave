@@ -307,8 +307,27 @@ async function initializeDesktop() {
     copyAddress.disabled = false;
     networkState.innerHTML = '<span class="tiny-dot"></span> Ready on your Wi-Fi network';
     networkState.classList.add("online");
-    await loadAudioDevices();
+  } catch (error) {
+    address.textContent = "Network address unavailable";
+    networkState.textContent = String(error);
+    setStatus("error", "Network address unavailable", "Connect this PC to Wi-Fi or Ethernet, then try again.");
+  }
 
+  try {
+    await loadAudioDevices();
+  } catch (error) {
+    const option = document.createElement("option");
+    option.value = "";
+    option.textContent = "Audio outputs could not be loaded";
+    deviceSelect.replaceChildren(option);
+    deviceSelect.disabled = true;
+    startButton.disabled = true;
+    $("device-hint").textContent = `Could not load audio outputs: ${String(error)}`;
+    setStatus("error", "Audio outputs unavailable", "Refresh the output list to try again.");
+    updateDeviceControls();
+  }
+
+  try {
     await listen("stream-status", ({ payload }) => {
       if (payload.state === "connected") {
         setStatus("connected", "Phone connected", "PC audio is streaming live.");
@@ -334,14 +353,16 @@ async function initializeDesktop() {
         setStatus("", "Ready when you are", "Audio capture stays off until someone connects.");
       }
     });
+  } catch (error) {
+    showToast(`Could not monitor stream status: ${String(error)}`);
+  }
 
+  try {
     await listen("stream-stats", ({ payload }) => {
       $("device-hint").textContent = `${payload.source} · ${payload.rateKbps} kb/s · peak ${payload.peakDbfs.toFixed(0)} dBFS · RMS ${payload.rmsDbfs.toFixed(0)} dBFS · capture drops ${payload.captureDrops} · gaps ${payload.discontinuities}`;
     });
   } catch (error) {
-    address.textContent = "Network address unavailable";
-    networkState.textContent = String(error);
-    setStatus("error", "Desktop app not connected", "Open Simple Wave from its desktop window to stream.");
+    showToast(`Could not monitor stream stats: ${String(error)}`);
   }
 }
 
@@ -367,6 +388,7 @@ async function loadAudioDevices() {
   $("device-hint").textContent = audioDevices.length
     ? `Captures audio from ${deviceSelect.selectedOptions[0].textContent}.`
     : "Connect or enable a Windows audio device, then refresh this list.";
+  deviceSelect.disabled = running;
   startButton.disabled = audioDevices.length === 0;
   updateDeviceControls();
 }
