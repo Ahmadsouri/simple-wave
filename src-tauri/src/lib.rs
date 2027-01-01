@@ -77,20 +77,6 @@ struct StreamStats {
     rms_dbfs: f32,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateCheck {
-    status: &'static str,
-    version: Option<String>,
-    notes: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateInstall {
-    status: &'static str,
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ControlMessage {
@@ -269,36 +255,10 @@ fn stop_stream(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-fn check_for_updates() -> UpdateCheck {
-    if cfg!(debug_assertions) {
-        UpdateCheck {
-            status: "mockAvailable",
-            version: Some(format!("{}-offline-test", env!("CARGO_PKG_VERSION"))),
-            notes: Some(
-                "Offline simulation of an online check. No server or update package is used."
-                    .to_string(),
-            ),
-        }
-    } else {
-        UpdateCheck {
-            status: "notConfigured",
-            version: None,
-            notes: Some("A signed HTTPS update feed has not been configured.".to_string()),
-        }
-    }
-}
-
-#[tauri::command]
-fn install_update(version: String) -> Result<UpdateInstall, String> {
-    if cfg!(debug_assertions) && version == format!("{}-offline-test", env!("CARGO_PKG_VERSION")) {
-        return Ok(UpdateInstall { status: "mock" });
-    }
-    Err("No signed update feed is configured for this build.".to_string())
-}
-
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(AppState::default())
         .setup(|app| {
             let open = MenuItem::with_id(app, "open", "Open Simple Wave", true, None::<&str>)?;
@@ -358,9 +318,7 @@ pub fn run() {
             get_startup_info,
             get_audio_devices,
             start_stream,
-            stop_stream,
-            check_for_updates,
-            install_update
+            stop_stream
         ])
         .run(tauri::generate_context!())
         .expect("error while running Simple Wave");
@@ -1010,16 +968,6 @@ mod tests {
         assert!(is_supported_bitrate(96_000));
         assert!(is_supported_bitrate(160_000));
         assert!(!is_supported_bitrate(32_000));
-    }
-
-    #[test]
-    fn debug_update_preview_is_explicitly_non_installing() {
-        if cfg!(debug_assertions) {
-            let update = check_for_updates();
-            assert_eq!(update.status, "mockAvailable");
-            let result = install_update(update.version.unwrap()).unwrap();
-            assert_eq!(result.status, "mock");
-        }
     }
 
     #[test]

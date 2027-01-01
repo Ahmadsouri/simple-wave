@@ -24,6 +24,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -54,6 +55,7 @@ class AudioStreamService : Service() {
     private val worker = Executors.newSingleThreadExecutor()
     private val playbackQueue = ArrayBlockingQueue<ShortArray>(PLAYBACK_QUEUE_CAPACITY)
     private val running = AtomicBoolean(false)
+    private val playbackRunning = AtomicBoolean(false)
     @Volatile private var socket: DatagramSocket? = null
     @Volatile private var track: AudioTrack? = null
     @Volatile private var playbackThread: Thread? = null
@@ -112,6 +114,49 @@ class AudioStreamService : Service() {
     }
 
     private fun receive(host: String, token: String?) {
+        var retryAttempt = 0
+        var connectedOnce = false
+        try {
+            while (running.get()) {
+                try {
+                    receiveAttempt(host, token, connectedOnce) { connectedOnce = true }
+                    break
+                } catch (error: Exception) {
+                    if (!running.get()) break
+                    if (!isRetryableDisconnect(error, connectedOnce)) {
+                        publish(STATE_ERROR, error.message ?: "Audio connection failed.")
+                        break
+                    }
+
+                    retryAttempt++
+                    val delayMs = reconnectDelayMs(retryAttempt)
+                    publish(STATE_RECONNECTING, "Connection lost. Retrying in ${delayMs / 1000}s…")
+                    try {
+                        Thread.sleep(delayMs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        running.set(false)
+                    }
+                }
+            }
+        } finally {
+            running.set(false)
+            socket?.close()
+            socket = null
+            releasePlayer(null)
+            releaseWakeLock()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            if (currentStatus != STATE_ERROR) publish(STATE_DISCONNECTED, null)
+            stopSelf()
+        }
+    }
+
+    private fun receiveAttempt(
+        host: String,
+        token: String?,
+        reconnecting: Boolean,
+        onConnected: () -> Unit
+    ) {
         var decoder: OpusDecoder? = null
         try {
             val peer = InetAddress.getByName(host)
@@ -149,12 +194,13 @@ class AudioStreamService : Service() {
             while (running.get()) {
                 val now = System.currentTimeMillis()
                 if (decoder == null && now - handshakeStarted > HANDSHAKE_TIMEOUT_MS) {
-                    throw IllegalStateException(
+                    val message =
                         "No valid response from $host:$CONTROL_PORT. Update Simple Wave on that PC and keep streaming active. In Windows Firewall, allow Simple Wave for UDP $CONTROL_PORT on this Wi-Fi/local network only; do not disable the firewall. If that PC has multiple networks or a VPN, select it from Nearby PCs instead of using an old QR link."
-                    )
+                    if (reconnecting) throw SocketTimeoutException(message)
+                    throw IllegalStateException(message)
                 }
                 if (decoder != null && now - lastControlResponse > SERVER_TIMEOUT_MS) {
-                    throw IllegalStateException("The PC stopped responding. Tap Connect to retry.")
+                    throw SocketTimeoutException("The PC stopped responding.")
                 }
                 if (now - lastHandshake >= HELLO_INTERVAL_MS) {
                     val control = if (streamKey == null) {
@@ -312,6 +358,7 @@ class AudioStreamService : Service() {
                         decoder = OpusDecoder(SAMPLE_RATE, CHANNELS)
                         openAudioTrack()
                         publish(STATE_CONNECTED, "Securely connected · encrypted audio")
+                        onConnected()
                     }
                     continue
                 }
@@ -366,17 +413,10 @@ class AudioStreamService : Service() {
                     lastStatsAt = now
                 }
             }
-        } catch (error: Exception) {
-            if (running.get()) publish(STATE_ERROR, error.message ?: "Audio connection failed.")
         } finally {
-            running.set(false)
             socket?.close()
             socket = null
             releasePlayer(decoder)
-            releaseWakeLock()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            if (currentStatus != STATE_ERROR) publish(STATE_DISCONNECTED, null)
-            stopSelf()
         }
     }
 
@@ -411,6 +451,7 @@ class AudioStreamService : Service() {
         audioTrack.setVolume(currentVolume)
         audioTrack.play()
         track = audioTrack
+        playbackRunning.set(true)
         playbackThread = Thread({ playbackLoop(audioTrack) }, "stream-app-audio-output").apply {
         isDaemon = true
         start()
@@ -429,18 +470,20 @@ class AudioStreamService : Service() {
     }
 
     private fun playbackLoop(audioTrack: AudioTrack) {
-        while (running.get()) {
+        while (running.get() && playbackRunning.get()) {
             if (!hasAudioFocus) {
                 Thread.sleep(10)
                 continue
             }
             val samples = playbackQueue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS) ?: continue
             var offset = 0
-            while (offset < samples.size && running.get() && hasAudioFocus) {
+            while (offset < samples.size && running.get() && playbackRunning.get() && hasAudioFocus) {
                 val written = audioTrack.write(samples, offset, samples.size - offset, AudioTrack.WRITE_BLOCKING)
                 if (written < 0) {
-                    publish(STATE_ERROR, "Phone audio playback stopped unexpectedly.")
-                    running.set(false)
+                    if (running.get() && playbackRunning.get()) {
+                        publish(STATE_ERROR, "Phone audio playback stopped unexpectedly.")
+                        running.set(false)
+                    }
                     return
                 }
                 offset += written
@@ -491,7 +534,7 @@ class AudioStreamService : Service() {
     }
 
     private fun releasePlayer(decoder: OpusDecoder?) {
-        running.set(false)
+        playbackRunning.set(false)
         playbackQueue.clear()
         if (Thread.currentThread() !== playbackThread) {
             runCatching { playbackThread?.join(500) }
@@ -536,6 +579,7 @@ class AudioStreamService : Service() {
             .setContentTitle("Simple Wave")
             .setContentText(
                 if (currentStatus == STATE_CONNECTED) "Playing live audio from your PC"
+                else if (currentStatus == STATE_RECONNECTING) "Reconnecting to your PC audio"
                 else "Connecting to your PC audio"
             )
             .setSmallIcon(android.R.drawable.ic_media_play)
@@ -606,6 +650,7 @@ class AudioStreamService : Service() {
         const val EXTRA_TOKEN = "token"
         const val STATE_DISCONNECTED = "disconnected"
         const val STATE_CONNECTING = "connecting"
+        const val STATE_RECONNECTING = "reconnecting"
         const val STATE_CONNECTED = "connected"
         const val STATE_ERROR = "error"
 
@@ -620,6 +665,8 @@ class AudioStreamService : Service() {
         private const val HELLO_INTERVAL_MS = 2000L
         private const val HANDSHAKE_TIMEOUT_MS = 15_000L
         private const val SERVER_TIMEOUT_MS = 10_000L
+        private const val BASE_RECONNECT_DELAY_MS = 500L
+        private const val MAX_RECONNECT_DELAY_MS = 10_000L
         private const val STATS_INTERVAL_MS = 5_000L
         private const val MAX_RECOVERABLE_GAP = 4L
         private const val PCM_BYTES = 2
@@ -628,6 +675,14 @@ class AudioStreamService : Service() {
         private const val PROTOCOL = "airwave/2"
         private const val CHANNEL_ID = "live_pc_audio"
         private const val NOTIFICATION_ID = 45820
+
+        internal fun reconnectDelayMs(retryAttempt: Int): Long {
+            val exponent = (retryAttempt - 1).coerceIn(0, 5)
+            return minOf(MAX_RECONNECT_DELAY_MS, BASE_RECONNECT_DELAY_MS * (1L shl exponent))
+        }
+
+        internal fun isRetryableDisconnect(error: Exception, connectedOnce: Boolean): Boolean =
+            connectedOnce && (error is SocketTimeoutException || error is SocketException)
 
         fun startService(context: Context, host: String, token: String) {
             val intent = Intent(context, AudioStreamService::class.java)

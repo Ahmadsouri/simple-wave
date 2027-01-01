@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { check } from "@tauri-apps/plugin-updater";
 import QRCode from "qrcode";
 
 const $ = (id) => document.getElementById(id);
@@ -184,13 +186,25 @@ $("check-updates").addEventListener("click", async (event) => {
   button.disabled = true;
   button.textContent = "Checking…";
   try {
-    const result = await invokeWithTimeout("check_for_updates", {}, 30000);
-    if (result.status === "available" || result.status === "mockAvailable") {
-      openUpdateDialog(result);
-    } else if (result.status === "notConfigured") {
+    if (import.meta.env.DEV) {
+      openUpdateDialog({
+        status: "mockAvailable",
+        version: `${import.meta.env.VITE_APP_VERSION ?? "development"}-offline-test`,
+      });
+    } else if (import.meta.env.VITE_SIMPLE_WAVE_UPDATE_ENABLED !== "true") {
       showToast("Updates are not configured for this build");
     } else {
-      showToast("Simple Wave is up to date");
+      const update = await check({ timeout: 30000 });
+      if (update) {
+        openUpdateDialog({
+          status: "available",
+          version: update.version,
+          notes: update.body,
+          updater: update,
+        });
+      } else {
+        showToast("Simple Wave is up to date");
+      }
     }
   } catch (error) {
     showToast(`Could not check for updates: ${String(error)}`);
@@ -211,14 +225,13 @@ $("update-confirm").addEventListener("click", async () => {
   updateDialog.close();
   pendingUpdate = null;
   try {
-    const result = await invokeWithTimeout(
-      "install_update",
-      { version: update.version ?? "" },
-      30000
-    );
-    showToast(result.status === "mock"
-      ? "Simulation accepted. No update was installed."
-      : "Update installed. Restart Simple Wave to finish.");
+    if (update.status === "mockAvailable") {
+      showToast("Simulation accepted. No update was installed.");
+      return;
+    }
+    showToast("Downloading and installing update…");
+    await update.updater.downloadAndInstall();
+    await relaunch();
   } catch (error) {
     showToast(`Update could not be installed: ${String(error)}`);
   }

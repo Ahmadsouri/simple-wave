@@ -382,10 +382,13 @@ class MainActivity : Activity(), AudioStreamService.Listener {
                     ?: error("The update manifest must use HTTPS.")
                 connection.connectTimeout = 10_000
                 connection.readTimeout = 15_000
-                connection.instanceFollowRedirects = false
+                connection.instanceFollowRedirects = true
                 val manifestText = try {
                     if (connection.responseCode != HttpsURLConnection.HTTP_OK) {
                         error("Update service returned HTTP ${connection.responseCode}.")
+                    }
+                    if (!connection.url.protocol.equals("https", ignoreCase = true)) {
+                        error("The update manifest redirect must use HTTPS.")
                     }
                     connection.inputStream.bufferedReader(StandardCharsets.UTF_8).use { reader ->
                         reader.readText()
@@ -431,7 +434,7 @@ class MainActivity : Activity(), AudioStreamService.Listener {
                     ?: error("The update download must use HTTPS.")
                 connection.connectTimeout = 10_000
                 connection.readTimeout = 30_000
-                connection.instanceFollowRedirects = false
+                connection.instanceFollowRedirects = true
                 val folder = File(cacheDir, "updates").apply { mkdirs() }
                 val outputFile = File(folder, "simple-wave-${update.versionCode}.apk")
                 apk = outputFile
@@ -441,6 +444,9 @@ class MainActivity : Activity(), AudioStreamService.Listener {
                     val https = connection
                     if (https.responseCode != HttpsURLConnection.HTTP_OK) {
                         error("Update download returned HTTP ${https.responseCode}.")
+                    }
+                    if (!https.url.protocol.equals("https", ignoreCase = true)) {
+                        error("The update download redirect must use HTTPS.")
                     }
                     if (https.contentLengthLong > MAX_UPDATE_BYTES) {
                         error("The update package is larger than the 100 MiB limit.")
@@ -652,6 +658,8 @@ class MainActivity : Activity(), AudioStreamService.Listener {
         runOnUiThread {
             status.text = when (state) {
                 AudioStreamService.STATE_CONNECTING -> "Connecting to PC…"
+                AudioStreamService.STATE_RECONNECTING ->
+                    if (message.isNullOrBlank()) "Reconnecting to PC…" else "Reconnecting to PC…\n$message"
                 AudioStreamService.STATE_CONNECTED ->
                     if (message.isNullOrBlank()) "Connected · Playing PC audio"
                     else "Connected · Playing PC audio\n$message"
@@ -659,6 +667,7 @@ class MainActivity : Activity(), AudioStreamService.Listener {
                 else -> "Not connected"
             }
             val connected = state == AudioStreamService.STATE_CONNECTED
+            val reconnecting = state == AudioStreamService.STATE_RECONNECTING
             volumeCard.visibility = if (connected) android.view.View.VISIBLE else android.view.View.GONE
             if (connected) {
                 stopDiscovery()
@@ -672,14 +681,18 @@ class MainActivity : Activity(), AudioStreamService.Listener {
                     button?.text = if (compatible) "Connect" else "Update PC"
                 }
                 startDiscovery()
+            } else if (reconnecting) {
+                discoveryHint.text = "Connection lost. Simple Wave is retrying automatically."
             } else if (state == AudioStreamService.STATE_DISCONNECTED) {
                 startDiscovery()
             }
-            connectButton.text = if (connected) "Disconnect" else if (state == AudioStreamService.STATE_CONNECTING) "Connecting…" else "Connect"
+            connectButton.text = if (connected || reconnecting) "Disconnect"
+                else if (state == AudioStreamService.STATE_CONNECTING) "Connecting…"
+                else "Connect"
             connectButton.isEnabled = state != AudioStreamService.STATE_CONNECTING &&
-                (connected || !pairingInput.text.isNullOrBlank())
+                (connected || reconnecting || !pairingInput.text.isNullOrBlank())
             connectButton.setOnClickListener {
-                if (connected) {
+                if (connected || reconnecting) {
                     startService(Intent(this, AudioStreamService::class.java).setAction(AudioStreamService.ACTION_DISCONNECT))
                     connectButton.isEnabled = false
                     connectButton.text = "Disconnecting…"
